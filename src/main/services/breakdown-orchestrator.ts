@@ -262,8 +262,13 @@ export class BreakdownOrchestrator {
 
     const imageDataUrl = this.importer.readImageAsDataUrl(thread.imagePath, paper.id)
     const attachments = this.db.listThreadAttachments(thread.id)
+    const unboundInitialIds = attachments.filter((a) => !a.messageId).map((a) => a.id)
+    if (unboundInitialIds.length > 0) {
+      this.db.bindAttachmentsToMessage(unboundInitialIds, '__initial__')
+    }
     const hydratedAttachments = attachments.map((a) => ({
       ...a,
+      messageId: a.messageId ?? '__initial__',
       imageDataUrl: this.importer.readImageAsDataUrl(a.imagePath, paper.id)
     }))
     const allImages = [
@@ -398,17 +403,10 @@ export class BreakdownOrchestrator {
     const pages = this.db.getPaperPages(paper.id)
     const history = this.db.listThreadMessages(thread.id)
 
-    // Partition cross-page attachments into newly added (pending for THIS follow-up) vs earlier context
-    const lastHistoryCreatedAt =
-      history.length > 0 ? Math.max(...history.map((m) => m.createdAt)) : 0
-    const pendingAttachments =
-      history.length === 0
-        ? hydratedAttachments
-        : hydratedAttachments.filter((a) => a.createdAt > lastHistoryCreatedAt)
-    const earlierAttachments =
-      history.length === 0
-        ? []
-        : hydratedAttachments.filter((a) => a.createdAt <= lastHistoryCreatedAt)
+    // Partition cross-page attachments using explicit message_id binding:
+    // unbound attachments (messageId == null) belong to THIS follow-up turn even if added while a prior reply streamed.
+    const pendingAttachments = hydratedAttachments.filter((a) => !a.messageId)
+    const earlierAttachments = hydratedAttachments.filter((a) => Boolean(a.messageId))
 
     const pendingAttachmentImages = pendingAttachments
       .map((a) => a.imageDataUrl)
@@ -439,14 +437,20 @@ export class BreakdownOrchestrator {
       : this.resolveProfile(needsVision, input.profileId ?? thread.modelProfileId)
     const effectivePersona = this.db.resolveEffectivePaperPersona(paper.id)
 
-    // Persist the user's follow-up turn immediately
-    this.db.createMessage({
+    // Persist the user's follow-up turn immediately and bind pending cross-page references to this turn
+    const userMsg = this.db.createMessage({
       paperId: paper.id,
       threadId: thread.id,
       role: 'user',
       content: trimmedQuestion,
       quotedExcerpt: input.quotedExcerpt ?? null
     })
+    if (pendingAttachments.length > 0) {
+      this.db.bindAttachmentsToMessage(
+        pendingAttachments.map((a) => a.id),
+        userMsg.id
+      )
+    }
 
     // Auto-name a full-paper chat thread from its first user message
     if (thread.selectionType === 'chat' && history.length === 0 && thread.title === '全文对话') {
@@ -593,13 +597,34 @@ export class BreakdownOrchestrator {
       }
     }
 
-    // Replay recent turns (up to 6 turns) and strip old trailing follow-up chips so they never pollute context
-    for (const msg of history.slice(-6)) {
-      const content =
-        msg.role === 'user'
-          ? buildFollowUpUserPrompt(msg.content, msg.quotedExcerpt)
-          : stripTrailingFollowUpSection(msg.content)
-      llmMessages.push({ role: msg.role, content })
+    // Replay recent turns (up to 6 turns) with their bound cross-page references and strip old trailing follow-up chips
+    const replayedHistory = history.slice(-6)
+    const earlierByMessageId = new Map<string, typeof earlierAttachments>()
+    for (const att of earlierAttachments) {
+      if (!att.messageId || att.messageId === '__initial__') continue
+      const list = earlierByMessageId.get(att.messageId) ?? []
+      list.push(att)
+      earlierByMessageId.set(att.messageId, list)
+    }
+    for (const msg of replayedHistory) {
+      if (msg.role === 'user') {
+        const msgAtts = (earlierByMessageId.get(msg.id) ?? []).map((a) => ({
+          pageNumber: a.pageNumber,
+          selectionType: a.selectionType,
+          selectedText: a.selectedText,
+          hasImage: Boolean(a.imageDataUrl),
+          label: a.label
+        }))
+        llmMessages.push({
+          role: 'user',
+          content: buildFollowUpUserPrompt(msg.content, msg.quotedExcerpt, msgAtts)
+        })
+      } else {
+        llmMessages.push({
+          role: 'assistant',
+          content: stripTrailingFollowUpSection(msg.content)
+        })
+      }
     }
 
     // Attach newly added cross-page references and primary selection anchor directly onto THIS follow-up turn

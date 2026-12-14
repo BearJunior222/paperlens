@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowDown,
@@ -36,14 +36,18 @@ import {
   type ContentKind,
   type PythonRunResult
 } from '@shared/types'
-import { formatShortcutDisplay, matchesShortcut } from '@shared/shortcuts'
+import { formatShortcutDisplay, isImeComposing, matchesShortcut } from '@shared/shortcuts'
 import { useAppStore } from '../../store/useAppStore'
 import { InlineMarkdown, StructuredMarkdown } from './StructuredMarkdown'
 
 const QUICK_FOLLOWUPS = [
   { label: '举个具体数值例子', prompt: '请用极简的小维度（例如 B=1, T=3, d=4）举一个具体数值前向计算例子，一步步算给我看。' },
   { label: '展开中间推导', prompt: '请把这里省略的数学推导中间步骤完整展开，每一步注明依据。' },
-  { label: 'PyTorch 伪代码', prompt: '请给出对应的 PyTorch 风格核心代码实现，并在每行注释张量维度变化。' },
+  {
+    label: 'PyTorch 复现例程',
+    prompt:
+      '请给出单个可直接独立运行的纯 PyTorch 复现例程（顶部注释标出预计运行时间与 PyCharm 长时间训练调参点；优先以清晰 Demo 写透核心模块、mask/多头/数值稳定分支与关键对照实验，无法简化时采用 Config + nn.Module + 损失/优化器小步闭环；仅在核心公式、张量维度变化与数值稳定处写精炼中文注释；只用纯 torch 与标准库保证零报错；控制台清爽打印直觉数值对比表与一句话结论，不写冗余 assert；仅适合画图时按需用 try/except ImportError 附 matplotlib 图表）。'
+  },
   { label: '去掉它会怎样', prompt: '如果消融/去掉这一项设计，或者换成最朴素的替代方案，模型行为和性能会怎样变化？' }
 ]
 
@@ -51,7 +55,7 @@ const DEPTH_DRAFT_PROMPTS: Record<BreakdownDepth, string> = {
   intuitive: '请从【直觉入门】视角，用最简洁的通俗类比与具体小例子讲清这里的核心思想与动机：',
   technical: '请从【技术精讲】视角，按第一性原理拆解这里的符号维度、关键推导跳步与设计动机：',
   implementation:
-    '请从【实现复现】视角，给出可直接独立运行的精简 PyTorch 代码（标注张量维度、打印直观易懂的中文结果对比；仅在适合图形展示时按需附带 matplotlib 可视化，缺库自动降级）及关键工程注意点：',
+    '请从【实现复现】视角，给出单个可直接独立运行的纯 PyTorch 例程（顶部注释标出预计运行时间与 PyCharm 长训练调参点；优先写透核心模块、边界分支与对照实验，必要时用完整模块化训练闭环；关键公式/张量维度/数值稳定处写精炼中文注释；清爽直觉对比输出，不写冗余 assert；仅适合画图时按需 matplotlib 降级可视化）及关键工程注意点：',
   critical: '请从【审稿批判】视角，精炼指出这里的隐含假设、边界局限或消融盲区：',
   associate:
     '请从【技术联想】视角，围绕此处选中内容精炼补充：1）前作来源与后续演进技术路线（按时间/思路脉络点明每步解决的痛点）；2）同一问题的平行替代路线及核心取舍对比；3）2–3 篇最值得顺藤摸瓜的代表论文（给出标题与一句话核心摘要，仅列确信真实存在的论文，切勿编造）。'
@@ -243,16 +247,57 @@ export const BreakdownThreadPanel: React.FC<BreakdownThreadPanelProps> = ({
   }
 
   // Focus composer when Ctrl+L (or custom focusFollowUp shortcut) triggers
+  const lastHandledFocusNonceRef = useRef(0)
   useEffect(() => {
-    if (focusFollowUpNonce > 0) {
-      setTimeout(() => inputRef.current?.focus(), 30)
+    if (focusFollowUpNonce <= 0 || focusFollowUpNonce === lastHandledFocusNonceRef.current) return
+    lastHandledFocusNonceRef.current = focusFollowUpNonce
+    // Ignore stale nonces from an earlier paper/view when remounting
+    if (Date.now() - focusFollowUpNonce > 800) return
+    if (!thread && activePaperId) {
+      void createFullPaperChat(activePaperId)
+      setTimeout(() => inputRef.current?.focus(), 60)
+      return
     }
-  }, [focusFollowUpNonce])
+    setTimeout(() => inputRef.current?.focus(), 30)
+  }, [focusFollowUpNonce, thread, activePaperId, createFullPaperChat])
+
+  useEffect(() => {
+    if (!lightboxImage) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        setLightboxImage(null)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [lightboxImage])
 
   // Do NOT auto-scroll while tokens stream; only refresh the "scroll to bottom" button visibility
   useEffect(() => {
     updateScrollIndicator()
   }, [messages.length, streamState?.content])
+
+  const threadIdRef = useRef<string | null>(thread?.id ?? null)
+  threadIdRef.current = thread?.id ?? null
+
+  const handleQuoteFromAi = useCallback((excerpt: string) => {
+    setQuotedExcerpt(excerpt)
+    setTimeout(() => inputRef.current?.focus(), 30)
+  }, [])
+
+  const handleSendPythonResult = useCallback(
+    (code: string, result: PythonRunResult) => {
+      const currentThreadId = threadIdRef.current
+      if (!currentThreadId) return
+      const prompt = result.ok
+        ? `我在本地 PyTorch 环境运行了上面这段验算代码，输出如下：\n\`\`\`text\n${result.stdout || '(无输出)'}\n\`\`\`\n请结合实际张量形状和输出数值，帮我进一步解读关键维度或核对是否与论文公式完全一致。`
+        : `我在本地 PyTorch 环境运行下面这段代码时报错了：\n\`\`\`python\n${code.slice(0, 1400)}\n\`\`\`\n报错信息：\n\`\`\`text\n${result.stderr.slice(0, 1200)}\n\`\`\`\n请指出问题原因，并给出修正后可直接运行的完整 PyTorch 代码。`
+      void sendFollowUp(currentThreadId, prompt)
+    },
+    [sendFollowUp]
+  )
 
   const collapseHeaderButton = onCollapse ? (
     <button
@@ -295,7 +340,7 @@ export const BreakdownThreadPanel: React.FC<BreakdownThreadPanelProps> = ({
           <p className="mt-2 max-w-xs text-[13px] leading-relaxed text-apple-label-secondary">
             在左侧 PDF 中直接<span className="font-medium text-apple-primary">划选文字</span>，或按{' '}
             <kbd className="rounded-md border border-apple-separator-strong bg-apple-fill-tertiary px-1.5 py-0.5 font-mono text-[11px] text-apple-primary">
-              S
+              {formatShortcutDisplay(appSettings.shortcuts.toggleSnip)}
             </kbd>{' '}
             键<span className="font-medium text-apple-primary">框选公式 / 架构图 / 表格</span>
             ，也可直接开启基于论文全文的自由对话。
@@ -324,12 +369,15 @@ export const BreakdownThreadPanel: React.FC<BreakdownThreadPanelProps> = ({
       : null) ?? defaultTextProfile
   const showPreSendModelPicker = isFullPaperChat && messages.length === 0 && !isStreaming
   const attachments = thread.attachments ?? []
-  const lastMessageCreatedAt =
-    messages.length > 0 ? Math.max(...messages.map((m) => m.createdAt)) : 0
-  const pendingAttachments =
-    messages.length === 0
-      ? attachments
-      : attachments.filter((a) => a.createdAt > lastMessageCreatedAt)
+  // Unbound attachments (messageId == null) are queued for THIS next follow-up; bound ones render inline on their historical user turn
+  const pendingAttachments = attachments.filter((a) => !a.messageId)
+  const attachmentsByMessageId = new Map<string, typeof attachments>()
+  for (const att of attachments) {
+    if (!att.messageId || att.messageId === '__initial__') continue
+    const list = attachmentsByMessageId.get(att.messageId) ?? []
+    list.push(att)
+    attachmentsByMessageId.set(att.messageId, list)
+  }
 
   const outlineToggleButton = chatOutlineEnabled ? (
     <button
@@ -422,17 +470,7 @@ export const BreakdownThreadPanel: React.FC<BreakdownThreadPanelProps> = ({
     }, 20)
   }
 
-  const handleQuoteFromAi = (excerpt: string) => {
-    setQuotedExcerpt(excerpt)
-    setTimeout(() => inputRef.current?.focus(), 30)
-  }
-
-  const handleSendPythonResult = (code: string, result: PythonRunResult) => {
-    const prompt = result.ok
-      ? `我在本地 PyTorch 环境运行了上面这段验算代码，输出如下：\n\`\`\`text\n${result.stdout || '(无输出)'}\n\`\`\`\n请结合实际张量形状和输出数值，帮我进一步解读关键维度或核对是否与论文公式完全一致。`
-      : `我在本地 PyTorch 环境运行下面这段代码时报错了：\n\`\`\`python\n${code.slice(0, 1400)}\n\`\`\`\n报错信息：\n\`\`\`text\n${result.stderr.slice(0, 1200)}\n\`\`\`\n请指出问题原因，并给出修正后可直接运行的完整 PyTorch 代码。`
-    void sendFollowUp(thread.id, prompt)
-  }
+  // Stable handlers handleQuoteFromAi / handleSendPythonResult are defined above via useCallback
 
   return (
     <div className="apple-pane flex h-full flex-col overflow-hidden rounded-2xl text-apple-primary">
@@ -820,6 +858,7 @@ export const BreakdownThreadPanel: React.FC<BreakdownThreadPanelProps> = ({
           return messages.map((msg, idx) => {
           const isHighlighted = highlightedMessageId === msg.id
           if (msg.role === 'user') {
+            const msgAttachments = attachmentsByMessageId.get(msg.id) ?? []
             return (
               <div
                 key={msg.id}
@@ -834,6 +873,45 @@ export const BreakdownThreadPanel: React.FC<BreakdownThreadPanelProps> = ({
                     isHighlighted ? 'ring-2 ring-apple-accent ring-offset-2 ring-offset-apple-content' : ''
                   }`}
                 >
+                  {msgAttachments.length > 0 && (
+                    <div className="mb-2 space-y-1.5">
+                      {msgAttachments.map((att) => (
+                        <div
+                          key={att.id}
+                          className="rounded-xl border border-white/20 bg-black/15 px-2.5 py-1.5 text-[12px] text-white/95"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() => requestJumpToPage(att.pageNumber)}
+                              title={`点击跳转到第 ${att.pageNumber} 页`}
+                              className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-white/90 underline-offset-2 hover:underline"
+                            >
+                              <Link2 className="h-3 w-3 shrink-0" />
+                              跨页引用 · p.{att.pageNumber}
+                            </button>
+                          </div>
+                          {att.imageDataUrl && (
+                            <img
+                              src={att.imageDataUrl}
+                              alt={att.label || `第 ${att.pageNumber} 页框选截图`}
+                              onClick={() => setLightboxImage(att.imageDataUrl ?? null)}
+                              title="点击放大查看引用截图"
+                              className="mt-1.5 max-h-28 max-w-full cursor-zoom-in rounded-lg border border-white/25 bg-white p-0.5 object-contain"
+                            />
+                          )}
+                          {att.selectedText.trim() && (
+                            <div
+                              title={att.selectedText}
+                              className="mt-1 line-clamp-3 border-l-2 border-white/55 pl-2 text-[11.5px] leading-relaxed text-white/90"
+                            >
+                              {att.selectedText}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   {msg.quotedExcerpt && (
                     <div className="mb-1.5 rounded-xl border-l-2 border-white/65 bg-black/15 px-2.5 py-1.5 text-[12px] text-white/90">
                       引用：「{msg.quotedExcerpt}」
@@ -1227,6 +1305,7 @@ export const BreakdownThreadPanel: React.FC<BreakdownThreadPanelProps> = ({
                 value={question}
                 onChange={(e) => setQuestion(e.target.value)}
                 onKeyDown={(e) => {
+                  if (isImeComposing(e)) return
                   if (matchesShortcut(e, appSettings.shortcuts.sendFollowUp)) {
                     e.preventDefault()
                     void handleSubmitQuestion()
@@ -1278,6 +1357,8 @@ export const BreakdownThreadPanel: React.FC<BreakdownThreadPanelProps> = ({
       {/* Image Lightbox */}
       {lightboxImage && (
         <div
+          role="dialog"
+          aria-modal="true"
           onClick={() => setLightboxImage(null)}
           className="apple-backdrop fixed inset-0 z-50 flex items-center justify-center p-8 pt-12"
         >

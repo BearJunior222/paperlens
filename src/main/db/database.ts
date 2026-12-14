@@ -401,6 +401,7 @@ export class PaperLensDatabase {
         id TEXT PRIMARY KEY,
         thread_id TEXT NOT NULL,
         paper_id TEXT NOT NULL,
+        message_id TEXT,
         page_number INTEGER NOT NULL,
         selection_type TEXT NOT NULL,
         selected_text TEXT NOT NULL DEFAULT '',
@@ -482,10 +483,63 @@ export class PaperLensDatabase {
     if (!threadCols.some((c) => c.name === 'ocr_text')) {
       this.db.run('ALTER TABLE threads ADD COLUMN ocr_text TEXT')
     }
+    const attachmentCols = this.queryAll<{ name: string }>('PRAGMA table_info(thread_attachments)')
+    let addedAttachmentMessageId = false
+    if (!attachmentCols.some((c) => c.name === 'message_id')) {
+      this.db.run('ALTER TABLE thread_attachments ADD COLUMN message_id TEXT')
+      addedAttachmentMessageId = true
+    }
     this.db.run('CREATE INDEX IF NOT EXISTS idx_papers_project ON papers(project_id)')
     this.db.run('CREATE INDEX IF NOT EXISTS idx_papers_folder ON papers(folder_id)')
     this.db.run('CREATE INDEX IF NOT EXISTS idx_project_folders_project ON project_folders(project_id, parent_id)')
     this.db.run('CREATE INDEX IF NOT EXISTS idx_papers_content_hash ON papers(content_hash)')
+    this.db.run('CREATE INDEX IF NOT EXISTS idx_attachments_message ON thread_attachments(message_id)')
+    if (addedAttachmentMessageId) {
+      this.backfillLegacyAttachmentMessageIds()
+    }
+  }
+
+  private backfillLegacyAttachmentMessageIds(): void {
+    const threadRows = this.queryAll<{ thread_id: string }>(
+      'SELECT DISTINCT thread_id FROM thread_attachments WHERE message_id IS NULL'
+    )
+    let updated = false
+    for (const tr of threadRows) {
+      const threadId = String(tr.thread_id)
+      const msgs = this.queryAll<{ id: string; role: string; created_at: number }>(
+        'SELECT id, role, created_at FROM messages WHERE thread_id = ? ORDER BY created_at ASC',
+        [threadId]
+      )
+      if (msgs.length === 0) continue
+      const atts = this.queryAll<{ id: string; created_at: number }>(
+        'SELECT id, created_at FROM thread_attachments WHERE thread_id = ? AND message_id IS NULL ORDER BY created_at ASC',
+        [threadId]
+      )
+      for (const att of atts) {
+        const attTs = Number(att.created_at)
+        const nextIdx = msgs.findIndex((m) => Number(m.created_at) >= attTs)
+        if (nextIdx < 0) continue
+        const nextMsg = msgs[nextIdx]
+        let targetMessageId: string | null = null
+        if (nextMsg.role === 'user') {
+          targetMessageId = String(nextMsg.id)
+        } else if (nextIdx === 0) {
+          targetMessageId = '__initial__'
+        } else {
+          const nextUser = msgs.slice(nextIdx + 1).find((m) => m.role === 'user')
+          if (nextUser) targetMessageId = String(nextUser.id)
+        }
+        if (targetMessageId) {
+          const stmt = this.db.prepare('UPDATE thread_attachments SET message_id = ? WHERE id = ?')
+          stmt.run([targetMessageId, String(att.id)])
+          stmt.free()
+          updated = true
+        }
+      }
+    }
+    if (updated) {
+      this.persist()
+    }
   }
 
   private persist(): void {
@@ -1638,6 +1692,7 @@ export class PaperLensDatabase {
       id: String(row.id),
       threadId: String(row.thread_id),
       paperId: String(row.paper_id),
+      messageId: row.message_id ? String(row.message_id) : null,
       pageNumber: Number(row.page_number),
       selectionType: String(row.selection_type) as 'text' | 'region',
       selectedText: String(row.selected_text ?? ''),
@@ -1699,6 +1754,17 @@ export class PaperLensDatabase {
     )
     this.execute('UPDATE threads SET updated_at = ? WHERE id = ?', [now, input.threadId])
     return this.getAttachment(id)!
+  }
+
+  bindAttachmentsToMessage(attachmentIds: string[], messageId: string): void {
+    const uniqueIds = Array.from(new Set(attachmentIds.filter(Boolean)))
+    if (uniqueIds.length === 0 || !messageId) return
+    const stmt = this.db.prepare('UPDATE thread_attachments SET message_id = ? WHERE id = ?')
+    for (const id of uniqueIds) {
+      stmt.run([messageId, id])
+    }
+    stmt.free()
+    this.persist()
   }
 
   deleteThreadAttachment(id: string): void {

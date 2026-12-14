@@ -280,9 +280,10 @@ export async function runLocalPythonCode(params: {
   pythonPath: string
   code: string
   sandboxRoot: string
+  mplConfigDir?: string
   timeoutMs?: number
 }): Promise<PythonRunResult> {
-  const { pythonPath, code, sandboxRoot, timeoutMs = 25000 } = params
+  const { pythonPath, code, sandboxRoot, mplConfigDir, timeoutMs = 60000 } = params
   const trimmedPath = pythonPath.trim()
   if (!trimmedPath) {
     return {
@@ -307,6 +308,10 @@ export async function runLocalPythonCode(params: {
   const runDir = path.join(sandboxRoot, `run_${uuidv4().slice(0, 8)}`)
   const chartDir = path.join(runDir, '_charts')
   fs.mkdirSync(chartDir, { recursive: true })
+  const effectiveMplConfigDir = mplConfigDir?.trim() || runDir
+  if (effectiveMplConfigDir !== runDir) {
+    fs.mkdirSync(effectiveMplConfigDir, { recursive: true })
+  }
   const scriptPath = path.join(runDir, 'verify.py')
   fs.writeFileSync(scriptPath, code, 'utf8')
   fs.writeFileSync(path.join(runDir, 'sitecustomize.py'), PYTHON_CHART_HOOK_SCRIPT, 'utf8')
@@ -316,6 +321,7 @@ export async function runLocalPythonCode(params: {
   try {
     const result = await executeProcess(trimmedPath, ['-u', scriptPath], runDir, timeoutMs, {
       MPLBACKEND: 'Agg',
+      MPLCONFIGDIR: effectiveMplConfigDir,
       PAPERLENS_CHART_DIR: chartDir,
       PYTHONPATH: mergedPyPath
     })

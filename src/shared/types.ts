@@ -188,6 +188,7 @@ export interface ThreadAttachment {
   id: string
   threadId: string
   paperId: string
+  messageId?: string | null
   pageNumber: number
   selectionType: 'text' | 'region'
   selectedText: string
@@ -629,7 +630,7 @@ export const DEPTH_MODE_META: Record<
   implementation: {
     label: '实现复现',
     shortLabel: '复现',
-    description: 'PyTorch 风格伪代码、张量形状与工程细节'
+    description: '模块化可运行 PyTorch 例程、关键注释与工程细节'
   },
   critical: {
     label: '审稿批判',

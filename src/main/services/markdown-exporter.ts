@@ -193,12 +193,24 @@ export function exportPaperToObsidianMarkdown(params: {
         lines.push('')
       }
 
-      // Cross-page Attachments
+      // Cross-page Attachments: render unbound/initial ones at thread header, and bound ones inline on their user turn
       const attachments = db.listThreadAttachments(t.id)
-      if (attachments.length > 0) {
-        lines.push('**跨页对照引用：**')
-        lines.push('')
-        for (const att of attachments) {
+      const messages = db.listThreadMessages(t.id)
+      const userMessageIds = new Set(messages.filter((m) => m.role === 'user').map((m) => m.id))
+      const attachmentsByMessageId = new Map<string, typeof attachments>()
+      const headerAttachments: typeof attachments = []
+      for (const att of attachments) {
+        if (att.messageId && userMessageIds.has(att.messageId)) {
+          const list = attachmentsByMessageId.get(att.messageId) ?? []
+          list.push(att)
+          attachmentsByMessageId.set(att.messageId, list)
+        } else {
+          headerAttachments.push(att)
+        }
+      }
+
+      const renderAttachmentList = (items: typeof attachments) => {
+        for (const att of items) {
           lines.push(`- **p.${att.pageNumber}** ${att.label}`)
           if (att.selectionType === 'region' && att.imagePath) {
             const relAtt = copySnipAsset(att.imagePath, `p${att.pageNumber}_ref`)
@@ -211,14 +223,26 @@ export function exportPaperToObsidianMarkdown(params: {
             lines.push(`  > ${att.selectedText.trim()}`)
           }
         }
+      }
+
+      if (headerAttachments.length > 0) {
+        lines.push('**跨页对照引用：**')
+        lines.push('')
+        renderAttachmentList(headerAttachments)
         lines.push('')
       }
 
-      const messages = db.listThreadMessages(t.id)
       for (let mIdx = 0; mIdx < messages.length; mIdx++) {
         const msg = messages[mIdx]
         if (msg.role === 'user') {
           lines.push(`#### 追问`)
+          const msgAttachments = attachmentsByMessageId.get(msg.id) ?? []
+          if (msgAttachments.length > 0) {
+            lines.push('**附带跨页引用：**')
+            lines.push('')
+            renderAttachmentList(msgAttachments)
+            lines.push('')
+          }
           if (msg.quotedExcerpt) {
             lines.push(`> 引用：「${msg.quotedExcerpt}」`)
             lines.push('')

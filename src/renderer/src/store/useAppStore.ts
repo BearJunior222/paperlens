@@ -1172,6 +1172,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     })
 
     try {
+      const hadUnboundAttachments = (currentThread?.attachments ?? []).some((a) => !a.messageId)
       // Only pass explicit per-turn profileId override; main process reads thread.modelProfileId
       // when needed and respects visionHandoffToText without being short-circuited by thread binding.
       await window.api.ai.sendFollowUp({
@@ -1181,7 +1182,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         profileId: profileId ?? undefined
       })
       await get().loadThreadMessages(targetThreadId)
-      if (currentThread?.selectionType === 'chat' && prevMessages.length === 0) {
+      if (
+        currentThread &&
+        (hadUnboundAttachments || (currentThread.selectionType === 'chat' && prevMessages.length === 0))
+      ) {
         const refreshed = await window.api.threads.list(currentThread.paperId)
         set({ threads: refreshed })
       }
@@ -1249,6 +1253,8 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     dispatchingFollowUpThreads.add(threadId)
     try {
+      const targetThread = get().threads.find((t) => t.id === threadId)
+      const hadUnboundAttachments = (targetThread?.attachments ?? []).some((a) => !a.messageId)
       await window.api.ai.sendFollowUp({
         threadId,
         question: next.question,
@@ -1256,6 +1262,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         profileId: next.profileId ?? undefined
       })
       await get().loadThreadMessages(threadId)
+      if (targetThread && hadUnboundAttachments) {
+        const refreshed = await window.api.threads.list(targetThread.paperId)
+        set({ threads: refreshed })
+      }
     } catch (err) {
       dispatchingFollowUpThreads.delete(threadId)
       const msg = err instanceof Error ? err.message : String(err)

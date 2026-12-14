@@ -74,6 +74,7 @@ import {
   translateDiscoveryPapers
 } from '../services/discovery-translator'
 import { executeStorageCleanup, scanStorageCleanup } from '../services/storage-cleaner'
+import { trashFileSafely, trashFilesSafely } from '../services/safe-trash'
 
 export function registerIpcHandlers(params: {
   getWindow: () => BrowserWindow | null
@@ -558,29 +559,39 @@ export function registerIpcHandlers(params: {
     const deletedMsgIds: string[] = []
     const failed: Array<{ id: string; title: string; error: string }> = []
 
-    for (const paperId of uniqueIds) {
+    const batchItems = uniqueIds.map((paperId) => {
       const paper = db.getPaper(paperId)
       const paperThreads = db.listThreads(paperId)
       const msgIds = paperThreads.flatMap((t) => db.listThreadMessages(t.id).map((m) => m.id))
-
-      const trashResult = await importer.trashPaperFiles(
+      return {
         paperId,
-        paper?.title ?? 'paper',
-        paper?.filePath ?? '',
-        (fullPath) => shell.trashItem(fullPath)
-      )
+        paperTitle: paper?.title ?? 'paper',
+        storedFilePath: paper?.filePath ?? '',
+        msgIds
+      }
+    })
 
-      if (!trashResult.ok) {
+    const trashOutcomes = await importer.trashPapersBatchFiles(
+      batchItems.map(({ paperId, paperTitle, storedFilePath }) => ({
+        paperId,
+        paperTitle,
+        storedFilePath
+      })),
+      (paths) => trashFilesSafely(paths)
+    )
+
+    for (const item of batchItems) {
+      const res = trashOutcomes.get(item.paperId)
+      if (!res?.ok) {
         failed.push({
-          id: paperId,
-          title: paper?.title ?? paperId,
-          error: trashResult.error ?? '移入系统回收站失败'
+          id: item.paperId,
+          title: item.paperTitle || item.paperId,
+          error: res?.error ?? '移入系统回收站失败'
         })
         continue
       }
-
-      deletedIds.push(paperId)
-      deletedMsgIds.push(...msgIds)
+      deletedIds.push(item.paperId)
+      deletedMsgIds.push(...item.msgIds)
     }
 
     if (deletedIds.length > 0) {
@@ -764,7 +775,8 @@ export function registerIpcHandlers(params: {
     return runLocalPythonCode({
       pythonPath,
       code,
-      sandboxRoot: path.join(dataRoot, 'sandbox')
+      sandboxRoot: path.join(dataRoot, 'sandbox'),
+      mplConfigDir: path.join(dataRoot, 'mpl-cache')
     })
   })
 
@@ -916,7 +928,7 @@ export function registerIpcHandlers(params: {
       input,
       isBabelDocBusy: () => babeldocQueue.isBusy(),
       isPythonBusy: () => hasActivePythonProcesses(),
-      trashItem: (fullPath) => shell.trashItem(fullPath),
+      trashItem: (fullPath) => trashFileSafely(fullPath),
       clearSessionCache: async () => {
         try {
           await session.defaultSession.clearCache()

@@ -50,6 +50,8 @@ import {
   eventToShortcutCombo,
   findShortcutConflict,
   formatShortcutDisplay,
+  isEditableEventTarget,
+  matchesShortcut,
   type ShortcutAction
 } from '@shared/shortcuts'
 import { useAppStore } from '../../store/useAppStore'
@@ -440,6 +442,34 @@ export const ModelSettingsModal: React.FC = () => {
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
   }, [cleanupConfirmOpen, cleaningStorage])
+
+  // Close settings modal on Escape or openSettings shortcut when not recording / confirming cleanup
+  useEffect(() => {
+    if (!settingsOpen || recordingAction || cleanupConfirmOpen) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+        e.preventDefault()
+        setSettingsOpen(false)
+        return
+      }
+      const hasModifier = e.ctrlKey || e.metaKey || e.altKey
+      if (
+        (!isEditableEventTarget(e.target) || hasModifier) &&
+        matchesShortcut(e, appSettings.shortcuts.openSettings)
+      ) {
+        e.preventDefault()
+        setSettingsOpen(false)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [
+    settingsOpen,
+    recordingAction,
+    cleanupConfirmOpen,
+    appSettings.shortcuts.openSettings,
+    setSettingsOpen
+  ])
 
   if (!settingsOpen) return null
 
@@ -2268,9 +2298,22 @@ export const ModelSettingsModal: React.FC = () => {
                                 {isCustomized && !isRecording && (
                                   <button
                                     type="button"
-                                    onClick={() =>
-                                      void updateShortcut(item.action, DEFAULT_SHORTCUTS[item.action])
-                                    }
+                                    onClick={() => {
+                                      const defaultCombo = DEFAULT_SHORTCUTS[item.action]
+                                      const conflict = findShortcutConflict(
+                                        appSettings.shortcuts,
+                                        item.action,
+                                        defaultCombo
+                                      )
+                                      if (conflict) {
+                                        showToast(
+                                          `默认快捷键「${formatShortcutDisplay(defaultCombo)}」已被「${conflict.label}」占用`,
+                                          'error'
+                                        )
+                                        return
+                                      }
+                                      void updateShortcut(item.action, defaultCombo)
+                                    }}
                                     aria-label={`恢复 ${item.label} 默认快捷键`}
                                     title="恢复该项默认"
                                     className="apple-btn-ghost flex h-7 w-7 items-center justify-center rounded-full"

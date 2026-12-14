@@ -56,25 +56,125 @@ export function resolveShortcuts(overrides?: Partial<Record<string, string>> | n
 }
 
 const MODIFIER_ONLY_KEYS = new Set(['Control', 'Shift', 'Alt', 'Meta', 'OS'])
+const UNUSABLE_KEYS = new Set(['Process', 'Unidentified', 'Dead'])
+
+const FULLWIDTH_KEY_MAP: Record<string, string> = {
+  '，': ',',
+  '。': '.',
+  '、': '\\',
+  '；': ';',
+  '：': ':',
+  '！': '!',
+  '？': '?',
+  '（': '(',
+  '）': ')',
+  '【': '[',
+  '】': ']',
+  '《': '<',
+  '》': '>',
+  '—': '-',
+  '　': 'Space'
+}
+
+const CODE_TO_KEY_MAP: Record<string, string> = {
+  Comma: ',',
+  Period: '.',
+  Slash: '/',
+  Backslash: '\\',
+  BracketLeft: '[',
+  BracketRight: ']',
+  Semicolon: ';',
+  Quote: "'",
+  Backquote: '`',
+  Equal: '=',
+  Minus: '-',
+  Space: 'Space',
+  Enter: 'Enter',
+  NumpadEnter: 'Enter',
+  Escape: 'Escape',
+  Backspace: 'Backspace',
+  Delete: 'Delete',
+  Tab: 'Tab',
+  ArrowLeft: 'ArrowLeft',
+  ArrowRight: 'ArrowRight',
+  ArrowUp: 'ArrowUp',
+  ArrowDown: 'ArrowDown',
+  Home: 'Home',
+  End: 'End',
+  PageUp: 'PageUp',
+  PageDown: 'PageDown',
+  NumpadAdd: '=',
+  NumpadSubtract: '-',
+  NumpadDecimal: '.'
+}
+
+function codeToKeyName(code?: string): string | null {
+  if (!code) return null
+  if (code.startsWith('Key') && code.length === 4) return code.slice(3).toUpperCase()
+  if (code.startsWith('Digit') && code.length === 6) return code.slice(5)
+  if (code.startsWith('Numpad') && code.length === 7 && /\d/.test(code[6])) return code[6]
+  if (/^F([1-9]|1[0-2])$/.test(code)) return code
+  return CODE_TO_KEY_MAP[code] ?? null
+}
 
 function normalizeKeyName(rawKey: string): string {
   if (rawKey === ' ') return 'Space'
   if (rawKey === '+') return '='
   if (rawKey === '_') return '-'
+  if (FULLWIDTH_KEY_MAP[rawKey]) return FULLWIDTH_KEY_MAP[rawKey]
   if (rawKey.length === 1) return rawKey.toUpperCase()
   return rawKey
 }
 
 export interface KeyLikeEvent {
   key: string
+  code?: string
   ctrlKey: boolean
   metaKey: boolean
   altKey: boolean
   shiftKey: boolean
+  isComposing?: boolean
+  keyCode?: number
+  nativeEvent?: { isComposing?: boolean; keyCode?: number }
+}
+
+export function isImeComposing(e: KeyLikeEvent): boolean {
+  if (e.isComposing || e.nativeEvent?.isComposing) return true
+  const hasModifier = e.ctrlKey || e.metaKey || e.altKey
+  if (!hasModifier && (e.key === 'Process' || e.keyCode === 229 || e.nativeEvent?.keyCode === 229)) {
+    return true
+  }
+  return false
+}
+
+function resolveEventKeyName(e: KeyLikeEvent): string | null {
+  if (!e.key || MODIFIER_ONLY_KEYS.has(e.key)) return null
+
+  // Windows Chinese IME often emits key='Process' or full-width punctuation ('，', '、')
+  // while keeping e.code accurate (e.g. 'Comma', 'Backslash', 'KeyS').
+  if (UNUSABLE_KEYS.has(e.key)) {
+    return codeToKeyName(e.code)
+  }
+
+  if (FULLWIDTH_KEY_MAP[e.key]) {
+    return codeToKeyName(e.code) ?? FULLWIDTH_KEY_MAP[e.key]
+  }
+
+  // Fallback to physical code for non-ASCII / control characters when a modifier is held
+  if (
+    (e.ctrlKey || e.metaKey || e.altKey) &&
+    e.key.length === 1 &&
+    (e.key.charCodeAt(0) < 32 || e.key.charCodeAt(0) > 126)
+  ) {
+    return codeToKeyName(e.code) ?? normalizeKeyName(e.key)
+  }
+
+  return normalizeKeyName(e.key)
 }
 
 export function eventToShortcutCombo(e: KeyLikeEvent): string | null {
-  if (!e.key || MODIFIER_ONLY_KEYS.has(e.key)) return null
+  const keyName = resolveEventKeyName(e)
+  if (!keyName) return null
   const parts: string[] = []
   if (e.ctrlKey || e.metaKey) parts.push('Ctrl')
   if (e.altKey) parts.push('Alt')
@@ -84,7 +184,7 @@ export function eventToShortcutCombo(e: KeyLikeEvent): string | null {
       parts.push('Shift')
     }
   }
-  parts.push(normalizeKeyName(e.key))
+  parts.push(keyName)
   return parts.join('+')
 }
 
@@ -131,4 +231,10 @@ export function isEditableEventTarget(target: EventTarget | null): boolean {
   const el = target as { tagName?: string; isContentEditable?: boolean } | null
   if (!el) return false
   return el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || Boolean(el.isContentEditable)
+}
+
+export function hasOpenModalDialog(): boolean {
+  const doc = (globalThis as { document?: { querySelector?: (selector: string) => unknown } })
+    .document
+  return Boolean(doc?.querySelector?.('[aria-modal="true"]'))
 }

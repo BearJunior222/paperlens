@@ -7,6 +7,7 @@ import {
   eventToShortcutCombo,
   findShortcutConflict,
   formatShortcutDisplay,
+  isImeComposing,
   matchesShortcut,
   resolveShortcuts
 } from '../src/shared/shortcuts'
@@ -76,6 +77,114 @@ describe('shortcuts helpers', () => {
     const merged = resolveShortcuts({ toggleSnip: 'Q', unknownKey: 'X' })
     expect(merged.toggleSnip).toBe('Q')
     expect(merged.findInPdf).toBe('Ctrl+F')
+  })
+
+  it('handles Windows Chinese IME full-width punctuation and Process key via physical e.code', () => {
+    // Ctrl+, under Chinese IME emitting full-width comma '，'
+    expect(
+      matchesShortcut(
+        {
+          key: '，',
+          code: 'Comma',
+          ctrlKey: true,
+          metaKey: false,
+          altKey: false,
+          shiftKey: false
+        },
+        'Ctrl+,'
+      )
+    ).toBe(true)
+
+    // Ctrl+, under Chinese IME emitting key='Process' (VK_PROCESSKEY = 229)
+    expect(
+      matchesShortcut(
+        {
+          key: 'Process',
+          code: 'Comma',
+          ctrlKey: true,
+          metaKey: false,
+          altKey: false,
+          shiftKey: false,
+          keyCode: 229
+        },
+        'Ctrl+,'
+      )
+    ).toBe(true)
+
+    // Ctrl+\ under Chinese IME emitting full-width '、'
+    expect(
+      matchesShortcut(
+        {
+          key: '、',
+          code: 'Backslash',
+          ctrlKey: true,
+          metaKey: false,
+          altKey: false,
+          shiftKey: false
+        },
+        'Ctrl+\\'
+      )
+    ).toBe(true)
+
+    // Bare 'S' toggleSnip under IME Process key with physical KeyS
+    expect(
+      matchesShortcut(
+        {
+          key: 'Process',
+          code: 'KeyS',
+          ctrlKey: false,
+          metaKey: false,
+          altKey: false,
+          shiftKey: false
+        },
+        'S'
+      )
+    ).toBe(true)
+
+    // Unusable 'Process' key with no physical code must return null (never recorded as 'Process')
+    expect(
+      eventToShortcutCombo({
+        key: 'Process',
+        ctrlKey: true,
+        metaKey: false,
+        altKey: false,
+        shiftKey: false
+      })
+    ).toBeNull()
+
+    // IME composition detection for Enter inside inputs
+    expect(
+      isImeComposing({
+        key: 'Enter',
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        shiftKey: false,
+        isComposing: true
+      })
+    ).toBe(true)
+    expect(
+      isImeComposing({
+        key: 'Process',
+        code: 'Enter',
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        shiftKey: false,
+        keyCode: 229
+      })
+    ).toBe(true)
+    expect(
+      isImeComposing({
+        key: 'Enter',
+        code: 'Enter',
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        shiftKey: false,
+        isComposing: false
+      })
+    ).toBe(false)
   })
 
   it('persists customized shortcuts in app_settings across DB reloads and supports reset', async () => {

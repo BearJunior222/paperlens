@@ -177,6 +177,103 @@ describe('v0.2 attachments, settings, and Obsidian Markdown export', () => {
 
     db.close()
   })
+
+  it('binds cross-page attachments to specific user follow-up turns, exports them inline, and backfills legacy databases', async () => {
+    fs.mkdirSync(tmpRoot, { recursive: true })
+    const dbPath = path.join(tmpRoot, 'att-binding.db')
+    const db = new PaperLensDatabase(dbPath)
+    await db.init()
+
+    const paper = db.createPaper({
+      title: 'Attention Attachment Binding Test',
+      sourceType: 'local',
+      filePath: 'source.pdf'
+    })
+    const thread = db.createThread({
+      paperId: paper.id,
+      pageNumber: 2,
+      selectionType: 'text',
+      selectedText: 'Original equation on p.2',
+      rects: [{ x: 0.1, y: 0.1, w: 0.5, h: 0.1 }],
+      contentKind: 'formula',
+      depthMode: 'technical'
+    })
+
+    // Initial assistant reply
+    db.createMessage({
+      paperId: paper.id,
+      threadId: thread.id,
+      role: 'assistant',
+      content: '## 1. 核心直觉\n初始拆解。'
+    })
+
+    // User adds cross-page attachment for follow-up turn 1
+    const att1 = db.createThreadAttachment({
+      threadId: thread.id,
+      paperId: paper.id,
+      pageNumber: 5,
+      selectionType: 'text',
+      selectedText: 'Table 2 ablation row showing +4.2% gain',
+      rects: [{ x: 0.1, y: 0.2, w: 0.6, h: 0.1 }]
+    })
+    expect(att1.messageId).toBeNull()
+
+    // Even if another assistant message arrives before user sends, unbound attachment stays pending (messageId === null)
+    const userTurn1 = db.createMessage({
+      paperId: paper.id,
+      threadId: thread.id,
+      role: 'user',
+      content: '表 2 这行和第 2 页公式怎么对应？'
+    })
+    db.bindAttachmentsToMessage([att1.id], userTurn1.id)
+
+    const loadedAtts = db.listThreadAttachments(thread.id)
+    expect(loadedAtts).toHaveLength(1)
+    expect(loadedAtts[0].messageId).toBe(userTurn1.id)
+
+    // Export Obsidian Markdown should attach att1 inline under the user's follow-up turn, not only at thread top
+    const outDir = path.join(tmpRoot, 'att-binding-export')
+    const exported = exportPaperToObsidianMarkdown({
+      db,
+      paperId: paper.id,
+      scope: 'all',
+      targetDirectory: outDir
+    })
+    const md = fs.readFileSync(exported.filePath!, 'utf8')
+    expect(md).toContain('#### 追问')
+    expect(md).toContain('**附带跨页引用：**')
+    expect(md).toContain('Table 2 ablation row showing +4.2% gain')
+    expect(md.indexOf('#### 追问')).toBeLessThan(md.indexOf('Table 2 ablation row showing +4.2% gain'))
+
+    // Verify legacy DB backfill when message_id column did not exist before migration
+    db.close()
+    const legacyDbPath = path.join(tmpRoot, 'legacy-no-msgid.db')
+    const initSqlJs = (await import('sql.js')).default
+    const SQL = await initSqlJs()
+    const raw = new SQL.Database()
+    raw.run(`
+      PRAGMA user_version = 6;
+      CREATE TABLE papers (id TEXT PRIMARY KEY, title TEXT NOT NULL, authors_json TEXT NOT NULL DEFAULT '[]', abstract TEXT NOT NULL DEFAULT '', source_type TEXT NOT NULL, source_id TEXT, file_path TEXT NOT NULL, page_count INTEGER NOT NULL DEFAULT 0, last_read_page INTEGER NOT NULL DEFAULT 1, outline_json TEXT NOT NULL DEFAULT '[]', notations_json TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE threads (id TEXT PRIMARY KEY, paper_id TEXT NOT NULL, page_number INTEGER NOT NULL, selection_type TEXT NOT NULL, selected_text TEXT NOT NULL DEFAULT '', image_path TEXT, rects_json TEXT NOT NULL DEFAULT '[]', content_kind TEXT NOT NULL DEFAULT 'general', depth_mode TEXT NOT NULL DEFAULT 'technical', title TEXT NOT NULL DEFAULT '', color TEXT NOT NULL DEFAULT '#3B82F6', pinned INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE thread_attachments (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, paper_id TEXT NOT NULL, page_number INTEGER NOT NULL, selection_type TEXT NOT NULL, selected_text TEXT NOT NULL DEFAULT '', image_path TEXT, rects_json TEXT NOT NULL DEFAULT '[]', label TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+      CREATE TABLE messages (id TEXT PRIMARY KEY, paper_id TEXT NOT NULL, thread_id TEXT, scope TEXT NOT NULL DEFAULT 'thread', role TEXT NOT NULL, content TEXT NOT NULL, quoted_excerpt TEXT, model_used TEXT, created_at INTEGER NOT NULL);
+    `)
+    raw.run(`INSERT INTO papers (id, title, source_type, file_path, created_at) VALUES ('p1', 'Legacy', 'local', 'source.pdf', 10)`)
+    raw.run(`INSERT INTO threads (id, paper_id, page_number, selection_type, created_at, updated_at) VALUES ('t1', 'p1', 1, 'text', 20, 20)`)
+    raw.run(`INSERT INTO messages (id, paper_id, thread_id, role, content, created_at) VALUES ('m_init', 'p1', 't1', 'assistant', 'initial', 100)`)
+    raw.run(`INSERT INTO thread_attachments (id, thread_id, paper_id, page_number, selection_type, selected_text, label, created_at) VALUES ('a_turn1', 't1', 'p1', 3, 'text', 'ref for turn 1', 'p.3', 150)`)
+    raw.run(`INSERT INTO messages (id, paper_id, thread_id, role, content, created_at) VALUES ('m_u1', 'p1', 't1', 'user', 'question 1', 200)`)
+    raw.run(`INSERT INTO thread_attachments (id, thread_id, paper_id, page_number, selection_type, selected_text, label, created_at) VALUES ('a_pending', 't1', 'p1', 4, 'text', 'pending ref', 'p.4', 300)`)
+    fs.writeFileSync(legacyDbPath, Buffer.from(raw.export()))
+    raw.close()
+
+    const migrated = new PaperLensDatabase(legacyDbPath)
+    await migrated.init()
+    const migratedAtts = migrated.listThreadAttachments('t1')
+    expect(migratedAtts.find((a) => a.id === 'a_turn1')?.messageId).toBe('m_u1')
+    expect(migratedAtts.find((a) => a.id === 'a_pending')?.messageId).toBeNull()
+    migrated.close()
+  })
 })
 
 describe('parseLooseJson', () => {

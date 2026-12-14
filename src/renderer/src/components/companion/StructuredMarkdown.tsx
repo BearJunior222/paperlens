@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -158,6 +158,16 @@ export const InlineMarkdown: React.FC<{ text: string }> = React.memo(({ text }) 
 })
 InlineMarkdown.displayName = 'InlineMarkdown'
 
+// Pure in-memory session flag: resets to false on app restart
+let skipPythonConfirmInSession = false
+
+interface MarkdownCodeContextValue {
+  streaming?: boolean
+  onSendPythonResult?: (code: string, result: PythonRunResult) => void
+}
+
+const MarkdownCodeContext = createContext<MarkdownCodeContextValue>({})
+
 const CodePreBlock: React.FC<{
   children?: React.ReactNode
   streaming?: boolean
@@ -166,6 +176,7 @@ const CodePreBlock: React.FC<{
   const [copied, setCopied] = useState(false)
   const [running, setRunning] = useState(false)
   const [confirmRunOpen, setConfirmRunOpen] = useState(false)
+  const [skipConfirmDraft, setSkipConfirmDraft] = useState(false)
   const [runResult, setRunResult] = useState<PythonRunResult | null>(null)
   const [zoomedImage, setZoomedImage] = useState<string | null>(null)
 
@@ -174,6 +185,7 @@ const CodePreBlock: React.FC<{
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault()
+        e.stopPropagation()
         setConfirmRunOpen(false)
       }
     }
@@ -243,6 +255,16 @@ const CodePreBlock: React.FC<{
     }
   }
 
+  const handleRequestRunPython = () => {
+    if (running || !rawCode.trim()) return
+    if (skipPythonConfirmInSession) {
+      void executeRunPython()
+      return
+    }
+    setSkipConfirmDraft(false)
+    setConfirmRunOpen(true)
+  }
+
   return (
     <div className="my-3 overflow-hidden rounded-2xl border border-apple-separator bg-apple-content">
       <div className="flex items-center justify-between border-b border-apple-separator bg-apple-fill-tertiary/55 px-3.5 py-1.5 text-[11px]">
@@ -253,10 +275,11 @@ const CodePreBlock: React.FC<{
           {isPython && !streaming && (
             <button
               type="button"
-              onClick={() => setConfirmRunOpen(true)}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={handleRequestRunPython}
               disabled={running}
               className="flex h-6 items-center gap-1 rounded-full bg-apple-success-fill px-2.5 text-[11px] font-medium text-white shadow-sm transition hover:opacity-90 disabled:opacity-50"
-              title="使用本机配置好的 Python (PyTorch) 环境运行此代码块（运行前需人工确认代码安全）"
+              title="使用本机配置好的 Python (PyTorch) 环境运行此代码块"
             >
               {running ? (
                 <Loader2 className="h-3 w-3 animate-spin" />
@@ -268,6 +291,7 @@ const CodePreBlock: React.FC<{
           )}
           <button
             type="button"
+            onMouseDown={(e) => e.stopPropagation()}
             onClick={handleCopy}
             className="apple-btn-secondary flex h-6 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium"
           >
@@ -305,12 +329,21 @@ const CodePreBlock: React.FC<{
                 确认在本机 Python 环境中运行代码？
               </h3>
               <p className="mt-1.5 text-[12.5px] leading-relaxed text-apple-label-secondary">
-                代码将在独立临时目录与最小环境变量下运行（已隔离宿主敏感环境变量、默认 25 秒超时），但仍以当前系统用户权限执行。请先检查下方代码确认安全后再运行：
+                代码将在独立临时目录与最小环境变量下运行（已隔离宿主敏感环境变量、默认 60 秒超时），但仍以当前系统用户权限执行。请先检查下方代码确认安全后再运行：
               </p>
               <pre className="mt-3 max-h-60 overflow-auto rounded-xl border border-apple-separator bg-apple-window p-3 font-mono text-[11.5px] leading-relaxed text-apple-primary">
                 {rawCode.trim()}
               </pre>
-              <div className="mt-4 flex items-center justify-end gap-2">
+              <label className="mt-3 inline-flex cursor-pointer items-center gap-2 self-start text-[12px] text-apple-label-secondary select-none">
+                <input
+                  type="checkbox"
+                  checked={skipConfirmDraft}
+                  onChange={(e) => setSkipConfirmDraft(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-apple-separator-strong accent-apple-accent"
+                />
+                <span>本次应用会话内不再提示（重启后恢复确认）</span>
+              </label>
+              <div className="mt-3.5 flex items-center justify-end gap-2">
                 <button
                   type="button"
                   autoFocus
@@ -321,7 +354,12 @@ const CodePreBlock: React.FC<{
                 </button>
                 <button
                   type="button"
-                  onClick={() => void executeRunPython()}
+                  onClick={() => {
+                    if (skipConfirmDraft) {
+                      skipPythonConfirmInSession = true
+                    }
+                    void executeRunPython()
+                  }}
                   className="flex h-8 items-center gap-1.5 rounded-full bg-apple-success-fill px-4 text-[12.5px] font-medium text-white shadow-sm transition hover:opacity-90"
                 >
                   <Play className="h-3 w-3 fill-current" />
@@ -445,6 +483,27 @@ const CodePreBlock: React.FC<{
   )
 }
 
+const MarkdownPreBlock: React.FC<{ children?: React.ReactNode }> = ({ children }) => {
+  const { streaming, onSendPythonResult } = useContext(MarkdownCodeContext)
+  return (
+    <CodePreBlock streaming={streaming} onSendPythonResult={onSendPythonResult}>
+      {children}
+    </CodePreBlock>
+  )
+}
+
+const MarkdownTableWrapper: React.FC<{ children?: React.ReactNode }> = ({ children }) => (
+  <div className="my-2 overflow-x-auto">
+    <table>{children}</table>
+  </div>
+)
+
+// Module-level constant keeps component identity stable across re-renders so CodePreBlock never unmounts
+const MARKDOWN_COMPONENTS = {
+  pre: MarkdownPreBlock,
+  table: MarkdownTableWrapper
+}
+
 const MarkdownBody: React.FC<{
   text: string
   streaming?: boolean
@@ -454,26 +513,21 @@ const MarkdownBody: React.FC<{
     () => normalizeMathDelimiters(text, { streaming, fixCjkBoldFlanking: true }),
     [text, streaming]
   )
+  const codeCtxValue = useMemo(
+    () => ({ streaming, onSendPythonResult }),
+    [streaming, onSendPythonResult]
+  )
   return (
     <div className="paperlens-md">
-      <ReactMarkdown
-        remarkPlugins={REMARK_PLUGINS}
-        rehypePlugins={REHYPE_PLUGINS}
-        components={{
-          pre: ({ children }) => (
-            <CodePreBlock streaming={streaming} onSendPythonResult={onSendPythonResult}>
-              {children}
-            </CodePreBlock>
-          ),
-          table: ({ children }) => (
-            <div className="my-2 overflow-x-auto">
-              <table>{children}</table>
-            </div>
-          )
-        }}
-      >
-        {normalized}
-      </ReactMarkdown>
+      <MarkdownCodeContext.Provider value={codeCtxValue}>
+        <ReactMarkdown
+          remarkPlugins={REMARK_PLUGINS}
+          rehypePlugins={REHYPE_PLUGINS}
+          components={MARKDOWN_COMPONENTS}
+        >
+          {normalized}
+        </ReactMarkdown>
+      </MarkdownCodeContext.Provider>
     </div>
   )
 })

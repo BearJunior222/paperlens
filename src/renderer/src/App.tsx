@@ -9,7 +9,7 @@ import {
   RotateCcw,
   X
 } from 'lucide-react'
-import { isEditableEventTarget, matchesShortcut } from '@shared/shortcuts'
+import { hasOpenModalDialog, isEditableEventTarget, matchesShortcut } from '@shared/shortcuts'
 import { useAppStore } from './store/useAppStore'
 import { LibraryView } from './components/library/LibraryView'
 import { ReaderWorkbench } from './components/reader/ReaderWorkbench'
@@ -90,7 +90,7 @@ export const App: React.FC = () => {
   // Global openSettings shortcut (default Ctrl+,); guard bare single keys when typing in inputs
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (settingsOpen) return
+      if (settingsOpen || hasOpenModalDialog()) return
       const hasModifier = e.ctrlKey || e.metaKey || e.altKey
       if (isEditableEventTarget(e.target) && !hasModifier) return
 

@@ -38,7 +38,13 @@ import {
 } from '../../services/pdf-utils'
 import { countNormalizedMatches, hasFragmentedCharSpacing } from '@shared/search-utils'
 import { hasSignificantRectOverlap, mergeLineRects } from '@shared/pdf-layout'
-import { formatShortcutDisplay, isEditableEventTarget, matchesShortcut } from '@shared/shortcuts'
+import {
+  formatShortcutDisplay,
+  hasOpenModalDialog,
+  isEditableEventTarget,
+  isImeComposing,
+  matchesShortcut
+} from '@shared/shortcuts'
 import { useAppStore } from '../../store/useAppStore'
 import { PdfPageView, type PendingSelection } from './PdfPageView'
 import { FloatingSnipLayer } from './FloatingSnipLayer'
@@ -705,10 +711,10 @@ export const PdfWorkbench: React.FC<PdfWorkbenchProps> = ({
     })
   }, [pdfDoc, loading, totalPages, paper.id, paper.lastReadPage, setCurrentPage])
 
-  // Dynamic user-customizable keyboard shortcuts (paused while Settings modal is open)
+  // Dynamic user-customizable keyboard shortcuts (paused while Settings or any modal dialog is open)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (settingsOpen) return
+      if (settingsOpen || hasOpenModalDialog()) return
 
       const inEditable = isEditableEventTarget(e.target)
       const hasModifier = e.ctrlKey || e.metaKey || e.altKey
@@ -757,7 +763,11 @@ export const PdfWorkbench: React.FC<PdfWorkbenchProps> = ({
         applyAnchoredScale(scaleRef.current - 0.3)
         return
       }
-      if (matchesShortcut(e, shortcuts.cancelAction)) {
+      if (
+        (!inEditable || hasModifier || e.key === 'Escape') &&
+        !isImeComposing(e) &&
+        matchesShortcut(e, shortcuts.cancelAction)
+      ) {
         if (searchOpen) {
           e.preventDefault()
           setSearchOpen(false)
@@ -770,9 +780,7 @@ export const PdfWorkbench: React.FC<PdfWorkbenchProps> = ({
         return
       }
 
-      if (inEditable) return
-
-      if (matchesShortcut(e, shortcuts.toggleSnip)) {
+      if ((!inEditable || hasModifier) && matchesShortcut(e, shortcuts.toggleSnip)) {
         e.preventDefault()
         setSnipMode(!snipMode)
         setPendingSelection(null)
@@ -1053,6 +1061,7 @@ export const PdfWorkbench: React.FC<PdfWorkbenchProps> = ({
             onMouseDown={(e) => e.stopPropagation()}
             onBlur={commitZoomEdit}
             onKeyDown={(e) => {
+              if (isImeComposing(e)) return
               if (e.key === 'Enter') {
                 e.preventDefault()
                 commitZoomEdit()
@@ -1107,7 +1116,9 @@ export const PdfWorkbench: React.FC<PdfWorkbenchProps> = ({
               <span>正在建立全文索引...</span>
             </>
           ) : (
-            <span>拖拽框选公式、架构图或实验表格 · 按 Esc 退出</span>
+            <span>
+              拖拽框选公式、架构图或实验表格 · 按 {formatShortcutDisplay(shortcuts.cancelAction)} 退出
+            </span>
           )}
         </div>
       )}
@@ -1124,11 +1135,13 @@ export const PdfWorkbench: React.FC<PdfWorkbenchProps> = ({
             value={searchInput}
             onChange={(e) => setSearchInput(e.target.value)}
             onKeyDown={(e) => {
+              if (isImeComposing(e)) return
               if (e.key === 'Enter') {
                 e.preventDefault()
                 jumpToSearchMatch(e.shiftKey ? activeMatchIdx - 1 : activeMatchIdx + 1)
               } else if (e.key === 'Escape') {
                 e.preventDefault()
+                e.stopPropagation()
                 setSearchOpen(false)
               }
             }}

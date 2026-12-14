@@ -12,7 +12,12 @@ import {
   Settings
 } from 'lucide-react'
 import type { PaperRecord } from '@shared/types'
-import { formatShortcutDisplay, isEditableEventTarget, matchesShortcut } from '@shared/shortcuts'
+import {
+  formatShortcutDisplay,
+  hasOpenModalDialog,
+  isEditableEventTarget,
+  matchesShortcut
+} from '@shared/shortcuts'
 import { useAppStore } from '../../store/useAppStore'
 import { PdfWorkbench } from '../pdf/PdfWorkbench'
 import { BreakdownThreadPanel } from '../companion/BreakdownThreadPanel'
@@ -73,7 +78,7 @@ export const ReaderWorkbench: React.FC<ReaderWorkbenchProps> = ({ paper }) => {
   // Reader-level shortcuts: toggle left/right sidebars & focus follow-up composer
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (settingsOpen) return
+      if (settingsOpen || hasOpenModalDialog()) return
       const hasModifier = e.ctrlKey || e.metaKey || e.altKey
       if (isEditableEventTarget(e.target) && !hasModifier) return
 

@@ -14,6 +14,7 @@ import type {
 import type { PaperLensDatabase } from '../db/database'
 import { fetchArxivWithRetry } from './arxiv-http'
 import { parsePaperIdentifier } from './identifier-parser'
+import { trashFileSafely, trashFilesSafely, type SafeTrashItemResult } from './safe-trash'
 
 export class DuplicatePaperError extends Error {
   readonly existingPaper: PaperRecord
@@ -848,13 +849,7 @@ export class PaperImporter {
           }
         }
 
-        const doTrash =
-          trashFn ??
-          (async (fullPath: string) => {
-            // eslint-disable-next-line @typescript-eslint/no-require-imports
-            const electron = require('electron') as typeof import('electron')
-            await electron.shell.trashItem(fullPath)
-          })
+        const doTrash = trashFn ?? ((fullPath: string) => trashFileSafely(fullPath))
 
         try {
           await doTrash(pathToTrash)
@@ -878,6 +873,105 @@ export class PaperImporter {
 
     this.deletePaperFiles(paperId)
     return { ok: true, trashedPdf }
+  }
+
+  async trashPapersBatchFiles(
+    items: Array<{ paperId: string; paperTitle: string; storedFilePath: string }>,
+    batchTrashFn?: (paths: string[]) => Promise<SafeTrashItemResult[]>
+  ): Promise<Map<string, { ok: boolean; trashedPdf: boolean; error?: string }>> {
+    const outcomes = new Map<string, { ok: boolean; trashedPdf: boolean; error?: string }>()
+    interface PreparedTrashItem {
+      paperId: string
+      absPdf: string
+      pathToTrash: string
+      didRename: boolean
+    }
+    const prepared: PreparedTrashItem[] = []
+    const noPdfIds: string[] = []
+
+    for (const item of items) {
+      const paperDir = path.resolve(this.libraryRoot, item.paperId)
+      const resolvedPdf = this.resolvePaperPdfPath(item.paperId, item.storedFilePath)
+      if (!resolvedPdf || !fs.existsSync(resolvedPdf)) {
+        noPdfIds.push(item.paperId)
+        continue
+      }
+      const absPdf = path.resolve(resolvedPdf)
+      const rel = path.relative(paperDir, absPdf)
+      const isInsidePaperDir = Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel))
+      if (!isInsidePaperDir) {
+        noPdfIds.push(item.paperId)
+        continue
+      }
+
+      const cleanedTitle = (item.paperTitle || '')
+        .replace(/[<>:"/\\|?*\u0000-\u001f]/g, ' ')
+        .replace(/\.+$/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 100)
+      const baseName = cleanedTitle || 'paper'
+      const targetFileName = baseName.toLowerCase().endsWith('.pdf') ? baseName : `${baseName}.pdf`
+      const targetPdfPath = path.join(paperDir, targetFileName)
+
+      let pathToTrash = absPdf
+      let didRename = false
+      if (
+        absPdf.toLowerCase() !== path.resolve(targetPdfPath).toLowerCase() &&
+        !fs.existsSync(targetPdfPath)
+      ) {
+        try {
+          fs.renameSync(absPdf, targetPdfPath)
+          pathToTrash = targetPdfPath
+          didRename = true
+        } catch {
+          pathToTrash = absPdf
+          didRename = false
+        }
+      }
+
+      prepared.push({ paperId: item.paperId, absPdf, pathToTrash, didRename })
+    }
+
+    for (const id of noPdfIds) {
+      this.deletePaperFiles(id)
+      outcomes.set(id, { ok: true, trashedPdf: false })
+    }
+
+    if (prepared.length > 0) {
+      const doBatchTrash = batchTrashFn ?? ((paths: string[]) => trashFilesSafely(paths))
+      let trashResults: SafeTrashItemResult[] = []
+      try {
+        trashResults = await doBatchTrash(prepared.map((p) => p.pathToTrash))
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        trashResults = prepared.map((p) => ({ path: p.pathToTrash, ok: false, error: msg }))
+      }
+      const resultByPath = new Map(trashResults.map((r) => [r.path, r]))
+
+      for (const entry of prepared) {
+        const res = resultByPath.get(entry.pathToTrash)
+        if (res?.ok) {
+          this.deletePaperFiles(entry.paperId)
+          outcomes.set(entry.paperId, { ok: true, trashedPdf: true })
+        } else {
+          if (entry.didRename && fs.existsSync(entry.pathToTrash) && !fs.existsSync(entry.absPdf)) {
+            try {
+              fs.renameSync(entry.pathToTrash, entry.absPdf)
+            } catch {
+              // ignore rollback rename error
+            }
+          }
+          outcomes.set(entry.paperId, {
+            ok: false,
+            trashedPdf: false,
+            error: res?.error ?? '移入系统回收站失败'
+          })
+        }
+      }
+    }
+
+    return outcomes
   }
 }
 

@@ -1,6 +1,10 @@
+import fs from 'fs'
+import path from 'path'
 import { describe, expect, it } from 'vitest'
 import {
   appendFollowUpSection,
+  buildFollowUpSystemPrompt,
+  buildFullPaperChatSystemPrompt,
   buildGroundedFollowUpGeneratorMessages,
   buildInitialUserPrompt,
   buildSystemPrompt,
@@ -337,8 +341,39 @@ describe('physically isolated follow-up generator helpers', () => {
     expect(implPrompt).toContain('## 1. 核心实现思路')
     expect(implPrompt).toContain('## 2. 可运行 PyTorch 实现')
     expect(implPrompt).toContain('## 3. 关键工程注意点')
+    expect(implPrompt).toContain('同一个可直接独立运行的 `python` 代码块')
+    expect(implPrompt).toContain('预计耗时')
+    expect(implPrompt).toContain('PyCharm')
+    expect(implPrompt).toContain('模块化完整闭环')
+    expect(implPrompt).toContain('不要写冗余的 `assert`')
+    expect(implPrompt).toContain('严禁硬编码 `.cuda()`')
     expect(implPrompt).toContain('按需可视化原则')
     expect(implPrompt).toContain('except ImportError: pass')
+
+    const followUpPrompt = buildFollowUpSystemPrompt({
+      paperTitle: 'Test Paper',
+      paperAbstract: '',
+      currentSection: '3. Method',
+      surroundingText: '',
+      crossReferences: [],
+      relevantNotations: []
+    })
+    expect(followUpPrompt).toContain('预计运行时间')
+    expect(followUpPrompt).toContain('PyCharm')
+    expect(followUpPrompt).toContain('不写冗余 `assert`')
+
+    const fullChatPrompt = buildFullPaperChatSystemPrompt('论文全文节选')
+    expect(fullChatPrompt).toContain('预计运行时间')
+    expect(fullChatPrompt).toContain('PyCharm')
+
+    // Regression guard: StructuredMarkdown must keep module-level MARKDOWN_COMPONENTS so CodePreBlock never unmounts on parent re-renders
+    const structuredMdSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/renderer/src/components/companion/StructuredMarkdown.tsx'),
+      'utf8'
+    )
+    expect(structuredMdSrc).toContain('const MARKDOWN_COMPONENTS = {')
+    expect(structuredMdSrc).toContain('components={MARKDOWN_COMPONENTS}')
+    expect(structuredMdSrc).toContain('skipPythonConfirmInSession')
 
     // Chinese + English content kind classification
     expect(guessContentKind('text', '由公式 (3) 定义的损失函数为 L = ||x - y||^2')).toBe('formula')

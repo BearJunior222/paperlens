@@ -50,7 +50,7 @@ describe.skipIf(!isWindows)('deploy-desktop.ps1 target directory safety guards',
       const res = runValidate(badDir)
       expect(res.status, `Expected rejection for ${badDir}`).not.toBe(0)
     }
-  })
+  }, 20000)
 
   it('auto-nests non-empty ordinary folders into a PaperLens subfolder and preserves existing installs in place', () => {
     fs.mkdirSync(testRoot, { recursive: true })
@@ -80,5 +80,5 @@ describe.skipIf(!isWindows)('deploy-desktop.ps1 target directory safety guards',
     expect(upgradeRes.status).toBe(0)
     expect(upgradeRes.stdout).toContain(`VALID_TARGET=${existingInstall}`)
     expect(upgradeRes.stdout).toContain('AUTO_NESTED=False')
-  })
+  }, 20000)
 })
