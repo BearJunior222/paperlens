@@ -1,0 +1,668 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ============================================================================
+   Authentic macOS Sequoia / Tahoe (Apple HIG) Semantic Design Tokens
+   ============================================================================ */
+:root {
+  color-scheme: light dark;
+
+  /* Surfaces (Pure neutral Apple grays + subtle pearlescent canvas) */
+  --bg-window-rgb: 245 245 247;
+  --bg-window: rgb(var(--bg-window-rgb));
+  --bg-canvas: linear-gradient(180deg, #f4f5f8 0%, #ebecef 100%);
+  --bg-sidebar: rgba(250, 250, 252, 0.78);
+  --bg-sidebar-opaque: #f3f3f6;
+  --bg-content: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-secondary-rgb: 242 242 247;
+  --bg-secondary: rgb(var(--bg-secondary-rgb));
+  --bg-tertiary: #e9e9ee;
+  --bg-underpage: #e5e5ea;
+
+  /* Apple Native System Fills (UIColor / NSColor translucent neutral layers) */
+  --fill-secondary: rgba(120, 120, 128, 0.16);
+  --fill-tertiary: rgba(118, 118, 128, 0.12);
+  --fill-quaternary: rgba(116, 116, 128, 0.075);
+  --fill-active: rgba(116, 116, 128, 0.14);
+
+  /* Regular Liquid Glass (Floating Functional Layer ONLY) */
+  --bg-glass: rgba(255, 255, 255, 0.72);
+  --bg-glass-strong: rgba(255, 255, 255, 0.82);
+  --bg-glass-opaque: #ffffff;
+  --bg-toolbar: rgba(246, 246, 249, 0.72);
+  --glass-border: rgba(60, 60, 67, 0.12);
+  --glass-highlight: rgba(255, 255, 255, 0.9);
+  --backdrop-overlay: rgba(0, 0, 0, 0.24);
+
+  /* Scrollbars */
+  --scrollbar-thumb: rgba(60, 60, 67, 0.2);
+  --scrollbar-thumb-hover: rgba(60, 60, 67, 0.36);
+
+  /* Labels (Apple dynamic labels, WCAG AA >= 4.5:1 verified) */
+  --label-primary: #1d1d1f;
+  --label-secondary: rgba(60, 60, 67, 0.72);
+  --label-tertiary: rgba(60, 60, 67, 0.56);
+
+  /* Hairline Separators (UIColor.separator) */
+  --separator: rgba(60, 60, 67, 0.11);
+  --separator-strong: rgba(60, 60, 67, 0.19);
+
+  /* Accent (macOS System Blue #007AFF + AA-safe button fill #0071E3) */
+  --accent-rgb: 0 122 255;
+  --accent: #0071e3;
+  --accent-hover: #0062cc;
+  --accent-text: #0062cc;
+  --accent-soft: rgba(0, 122, 255, 0.1);
+  --focus-ring: rgba(0, 122, 255, 0.42);
+  --selection-bg: rgba(0, 122, 255, 0.22);
+
+  /* Signals (Apple System Colors) */
+  --signal-destructive-rgb: 255 59 48;
+  --signal-destructive: #d70015;
+  --signal-destructive-fill: #d70015;
+  --signal-destructive-soft: rgba(255, 59, 48, 0.1);
+  --signal-success-rgb: 52 199 89;
+  --signal-success: #248a3d;
+  --signal-success-fill: #248a3d;
+  --signal-success-soft: rgba(52, 199, 89, 0.12);
+  --signal-warning: #b25000;
+  --signal-warning-soft: rgba(255, 149, 0, 0.12);
+
+  /* macOS System Green Switch */
+  --switch-on: #34c759;
+  --switch-off: rgba(120, 120, 128, 0.28);
+
+  /* Code & Paper */
+  --code-bg: #f5f5f7;
+  --code-inline-bg: rgba(118, 118, 128, 0.11);
+  --code-inline-fg: #1d1d1f;
+  --pdf-sheet-shadow:
+    0 2px 10px rgba(0, 0, 0, 0.07),
+    0 12px 32px rgba(0, 0, 0, 0.05),
+    0 0 0 0.5px rgba(60, 60, 67, 0.1);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg-window-rgb: 28 28 30;
+    --bg-window: rgb(var(--bg-window-rgb));
+    --bg-canvas: linear-gradient(180deg, #1b1b1e 0%, #131315 100%);
+    --bg-sidebar: rgba(38, 38, 42, 0.78);
+    --bg-sidebar-opaque: #242426;
+    --bg-content: #232326;
+    --bg-elevated: #2c2c2f;
+    --bg-secondary-rgb: 44 44 46;
+    --bg-secondary: rgb(var(--bg-secondary-rgb));
+    --bg-tertiary: #3a3a3c;
+    --bg-underpage: #111113;
+
+    --fill-secondary: rgba(120, 120, 128, 0.32);
+    --fill-tertiary: rgba(118, 118, 128, 0.24);
+    --fill-quaternary: rgba(118, 118, 128, 0.15);
+    --fill-active: rgba(118, 118, 128, 0.28);
+
+    --bg-glass: rgba(44, 44, 48, 0.74);
+    --bg-glass-strong: rgba(44, 44, 48, 0.86);
+    --bg-glass-opaque: #2c2c2f;
+    --bg-toolbar: rgba(30, 30, 33, 0.76);
+    --glass-border: rgba(255, 255, 255, 0.13);
+    --glass-highlight: rgba(255, 255, 255, 0.12);
+    --backdrop-overlay: rgba(0, 0, 0, 0.56);
+
+    --scrollbar-thumb: rgba(235, 235, 245, 0.22);
+    --scrollbar-thumb-hover: rgba(235, 235, 245, 0.38);
+
+    --label-primary: #f5f5f7;
+    --label-secondary: rgba(235, 235, 245, 0.7);
+    --label-tertiary: rgba(235, 235, 245, 0.54);
+
+    --separator: rgba(84, 84, 88, 0.48);
+    --separator-strong: rgba(84, 84, 88, 0.72);
+
+    --accent-rgb: 10 132 255;
+    --accent: #0071e3;
+    --accent-hover: #0a84ff;
+    --accent-text: #409cff;
+    --accent-soft: rgba(10, 132, 255, 0.18);
+    --focus-ring: rgba(10, 132, 255, 0.55);
+    --selection-bg: rgba(10, 132, 255, 0.32);
+
+    --signal-destructive-rgb: 255 69 58;
+    --signal-destructive: #ff453a;
+    --signal-destructive-fill: #d70015;
+    --signal-destructive-soft: rgba(255, 69, 58, 0.18);
+    --signal-success-rgb: 48 209 88;
+    --signal-success: #30d158;
+    --signal-success-fill: #248a3d;
+    --signal-success-soft: rgba(48, 209, 88, 0.16);
+    --signal-warning: #ff9f0a;
+    --signal-warning-soft: rgba(255, 159, 10, 0.16);
+
+    --switch-on: #30d158;
+    --switch-off: rgba(120, 120, 128, 0.42);
+
+    --code-bg: #17171a;
+    --code-inline-bg: rgba(235, 235, 245, 0.1);
+    --code-inline-fg: #f5f5f7;
+    --pdf-sheet-shadow:
+      0 8px 30px rgba(0, 0, 0, 0.52),
+      0 0 0 0.5px rgba(255, 255, 255, 0.08);
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --separator: rgba(0, 0, 0, 0.28);
+    --separator-strong: rgba(0, 0, 0, 0.44);
+    --glass-border: rgba(0, 0, 0, 0.32);
+    --label-secondary: #2c2c2e;
+    --label-tertiary: #48484a;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --separator: rgba(255, 255, 255, 0.3);
+      --separator-strong: rgba(255, 255, 255, 0.46);
+      --glass-border: rgba(255, 255, 255, 0.34);
+      --label-secondary: #d1d1d6;
+      --label-tertiary: #aeaeb2;
+    }
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --bg-glass: var(--bg-glass-opaque);
+    --bg-glass-strong: var(--bg-glass-opaque);
+    --bg-toolbar: var(--bg-content);
+    --bg-sidebar: var(--bg-sidebar-opaque);
+  }
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+    background: var(--bg-canvas);
+    color: var(--label-primary);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+  }
+
+  input,
+  textarea {
+    user-select: text;
+  }
+
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+}
+
+@layer components {
+  /* Native Window Titlebar Drag Regions & Safe Overlay Inset */
+  .apple-drag-region {
+    -webkit-app-region: drag;
+    user-select: none;
+  }
+  .apple-no-drag {
+    -webkit-app-region: no-drag;
+  }
+  .apple-titlebar-safe {
+    -webkit-app-region: drag;
+    user-select: none;
+    height: 44px;
+    padding-left: clamp(14px, calc(env(titlebar-area-x, 0px) + 10px), 104px);
+    padding-right: clamp(
+      156px,
+      calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw) + 16px),
+      240px
+    );
+  }
+
+  /* Studio Canvas Background */
+  .apple-canvas {
+    background: var(--bg-canvas);
+  }
+
+  /* Inset Floating macOS Tahoe Pane (Sidebar / Inspector) */
+  .apple-pane {
+    background-color: var(--bg-content);
+    border: 0.5px solid var(--separator);
+    box-shadow:
+      0 2px 10px rgba(0, 0, 0, 0.045),
+      0 10px 28px rgba(0, 0, 0, 0.035);
+  }
+
+  .apple-sidebar-pane {
+    background-color: var(--bg-sidebar);
+    border: 0.5px solid var(--glass-border);
+    box-shadow:
+      0 2px 10px rgba(0, 0, 0, 0.045),
+      inset 0 0.5px 0 var(--glass-highlight);
+    -webkit-backdrop-filter: blur(32px) saturate(1.7);
+    backdrop-filter: blur(32px) saturate(1.7);
+  }
+
+  /* Regular Liquid Glass — ONLY for Floating Functional Controls & Popovers */
+  .apple-glass {
+    background-color: var(--bg-glass-strong);
+    border: 0.5px solid var(--glass-border);
+    box-shadow:
+      0 10px 32px rgba(0, 0, 0, 0.13),
+      0 1px 3px rgba(0, 0, 0, 0.06),
+      inset 0 0.5px 0 var(--glass-highlight);
+    -webkit-backdrop-filter: blur(28px) saturate(1.75);
+    backdrop-filter: blur(28px) saturate(1.75);
+  }
+
+  /* Floating Liquid Glass Capsule (PDF top floating control bar / composer) */
+  .apple-glass-pill {
+    background-color: var(--bg-glass);
+    border: 0.5px solid var(--glass-border);
+    box-shadow:
+      0 8px 28px rgba(0, 0, 0, 0.11),
+      0 1px 2px rgba(0, 0, 0, 0.05),
+      inset 0 1px 0 var(--glass-highlight);
+    -webkit-backdrop-filter: blur(28px) saturate(1.85);
+    backdrop-filter: blur(28px) saturate(1.85);
+  }
+
+  .apple-toolbar {
+    background-color: var(--bg-toolbar);
+    -webkit-backdrop-filter: blur(24px) saturate(1.5);
+    backdrop-filter: blur(24px) saturate(1.5);
+  }
+
+  .apple-sidebar {
+    background-color: var(--bg-sidebar);
+    -webkit-backdrop-filter: blur(28px) saturate(1.6);
+    backdrop-filter: blur(28px) saturate(1.6);
+  }
+
+  .apple-sheet {
+    background-color: var(--bg-elevated);
+    border: 0.5px solid var(--glass-border);
+    box-shadow:
+      0 26px 70px rgba(0, 0, 0, 0.25),
+      0 2px 10px rgba(0, 0, 0, 0.08),
+      inset 0 0.5px 0 var(--glass-highlight);
+  }
+
+  .apple-backdrop {
+    background-color: var(--backdrop-overlay);
+    -webkit-backdrop-filter: blur(8px);
+    backdrop-filter: blur(8px);
+  }
+
+  /* macOS Inset Grouped Card (System Settings style) */
+  .apple-grouped-card {
+    background-color: var(--bg-content);
+    border: 0.5px solid var(--separator);
+    border-radius: 0.875rem;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+  }
+
+  .apple-segmented {
+    background-color: var(--fill-tertiary);
+    border-radius: 9999px;
+    padding: 2px;
+  }
+
+  .apple-segmented-active {
+    background-color: var(--bg-elevated);
+    color: var(--label-primary);
+    box-shadow:
+      0 1px 3px rgba(0, 0, 0, 0.12),
+      0 0 0 0.5px var(--separator);
+  }
+
+  /* Source List Neutral Selection (macOS Books / Notes style — ZERO pale-blue SaaS wash) */
+  .apple-source-row {
+    color: var(--label-primary);
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+  .apple-source-row:hover {
+    background-color: var(--fill-quaternary);
+  }
+  .apple-source-row-active {
+    background-color: var(--fill-tertiary);
+    color: var(--label-primary);
+    font-weight: 600;
+  }
+
+  .apple-btn-primary {
+    background-color: var(--accent);
+    color: #ffffff;
+    box-shadow:
+      0 1px 2px rgba(0, 0, 0, 0.14),
+      inset 0 0.5px 0 rgba(255, 255, 255, 0.22);
+    transition: background-color 140ms ease, transform 100ms ease, opacity 140ms ease;
+  }
+  .apple-btn-primary:hover:not(:disabled) {
+    background-color: var(--accent-hover);
+  }
+  .apple-btn-primary:active:not(:disabled) {
+    transform: scale(0.98);
+  }
+
+  .apple-btn-secondary {
+    background-color: var(--bg-elevated);
+    color: var(--label-primary);
+    border: 0.5px solid var(--separator-strong);
+    box-shadow: 0 0.5px 1.5px rgba(0, 0, 0, 0.06);
+    transition: background-color 140ms ease, border-color 140ms ease, transform 100ms ease;
+  }
+  .apple-btn-secondary:hover:not(:disabled) {
+    background-color: var(--fill-quaternary);
+  }
+  .apple-btn-secondary:active:not(:disabled) {
+    transform: scale(0.98);
+  }
+
+  .apple-btn-ghost {
+    color: var(--label-secondary);
+    background-color: transparent;
+    transition: background-color 130ms ease, color 130ms ease;
+  }
+  .apple-btn-ghost:hover:not(:disabled) {
+    background-color: var(--fill-quaternary);
+    color: var(--label-primary);
+  }
+
+  .apple-input {
+    background-color: var(--bg-content);
+    color: var(--label-primary);
+    border: 0.5px solid var(--separator-strong);
+    box-shadow: inset 0 0.5px 1px rgba(0, 0, 0, 0.04);
+    transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
+  }
+  .apple-input::placeholder {
+    color: var(--label-tertiary);
+  }
+  .apple-input:focus {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--focus-ring);
+  }
+
+  .apple-search-pill {
+    background-color: var(--fill-tertiary);
+    color: var(--label-primary);
+    border: 0.5px solid transparent;
+    transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+  }
+  .apple-search-pill:focus-within {
+    background-color: var(--bg-content);
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--focus-ring);
+  }
+
+  .apple-edge-handle {
+    background-color: var(--bg-glass-strong);
+    border-color: var(--glass-border);
+    color: var(--label-tertiary);
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
+    -webkit-backdrop-filter: blur(20px) saturate(1.5);
+    backdrop-filter: blur(20px) saturate(1.5);
+    transition: all 160ms ease;
+  }
+  .apple-edge-handle:hover {
+    color: var(--label-primary);
+    background-color: var(--bg-elevated);
+  }
+
+  .apple-pdf-sheet {
+    box-shadow: var(--pdf-sheet-shadow);
+  }
+
+  /* Subtle Apple Intelligence Streaming Glow (Signature Craft Moment) */
+  .apple-ai-glow {
+    position: relative;
+    border: 1px solid rgba(0, 122, 255, 0.28);
+    box-shadow:
+      0 0 0 1px rgba(175, 82, 222, 0.14),
+      0 4px 20px rgba(0, 122, 255, 0.08),
+      0 0 24px rgba(175, 82, 222, 0.07);
+  }
+}
+
+@media (prefers-color-scheme: dark) {
+  .apple-pdf-sheet canvas {
+    filter: brightness(0.95) contrast(1.01);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .apple-glass,
+  .apple-glass-pill,
+  .apple-toolbar,
+  .apple-sidebar,
+  .apple-sidebar-pane,
+  .apple-backdrop,
+  .apple-edge-handle {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* macOS subtle overlay scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+}
+
+/* PDF.js Text Layer alignment */
+.pdf-text-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  line-height: 1;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  z-index: 2;
+}
+
+.pdf-text-layer span,
+.pdf-text-layer br {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+}
+
+/* Hide ragged per-span browser ::selection paint inside PDF TextLayer;
+   PdfPageView renders smooth merged line-level selection bars instead. */
+.pdf-text-layer ::selection {
+  background: transparent;
+}
+
+/* Highlight flash animation when jumping from thread list */
+@keyframes anchor-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(0, 122, 255, 0.56);
+  }
+  70% {
+    box-shadow: 0 0 0 10px rgba(0, 122, 255, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(0, 122, 255, 0);
+  }
+}
+
+.animate-anchor-pulse {
+  animation: anchor-pulse 0.85s ease-out 2;
+}
+
+/* Editorial Academic Markdown Typography */
+.paperlens-md {
+  font-size: 0.875rem;
+  line-height: 1.74;
+  color: var(--label-primary);
+}
+
+.paperlens-md p {
+  margin: 0.45rem 0;
+}
+
+.paperlens-md strong {
+  font-weight: 600;
+  color: var(--label-primary);
+}
+
+.paperlens-md a {
+  color: var(--accent-text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.paperlens-md ul,
+.paperlens-md ol {
+  margin: 0.45rem 0;
+  padding-left: 1.35rem;
+}
+
+.paperlens-md ul {
+  list-style-type: disc;
+}
+
+.paperlens-md ol {
+  list-style-type: decimal;
+}
+
+.paperlens-md li {
+  margin: 0.24rem 0;
+}
+
+.paperlens-md blockquote {
+  border-left: 2.5px solid var(--separator-strong);
+  padding-left: 0.85rem;
+  color: var(--label-secondary);
+  margin: 0.55rem 0;
+}
+
+.paperlens-md table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.7rem 0;
+  font-size: 0.8125rem;
+}
+
+.paperlens-md th,
+.paperlens-md td {
+  border: 0.5px solid var(--separator);
+  padding: 0.45rem 0.65rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.paperlens-md th {
+  background-color: var(--fill-quaternary);
+  font-weight: 600;
+  color: var(--label-primary);
+}
+
+.paperlens-md pre {
+  background: var(--code-bg);
+  border: 0.5px solid var(--separator);
+  border-radius: 0.75rem;
+  padding: 0.75rem;
+  overflow-x: auto;
+  margin: 0.65rem 0;
+  font-size: 0.8rem;
+  color: var(--label-primary);
+}
+
+.paperlens-md code:not(pre code) {
+  background: var(--code-inline-bg);
+  color: var(--code-inline-fg);
+  padding: 0.12rem 0.38rem;
+  border-radius: 0.35rem;
+  font-size: 0.85em;
+}
+
+.paperlens-md .katex {
+  line-height: normal;
+}
+
+.paperlens-md .katex-display {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.4rem 0.1rem;
+  margin: 0.55rem 0;
+}
+
+.paperlens-md .katex-display > .katex {
+  white-space: nowrap;
+}
+
+.paperlens-md table {
+  margin: 0;
+}
+
+@media (prefers-color-scheme: dark) {
+  .hljs {
+    color: #e5e5ea;
+    background: transparent;
+  }
+  .hljs-keyword,
+  .hljs-selector-tag,
+  .hljs-literal {
+    color: #ff7ab2;
+  }
+  .hljs-string,
+  .hljs-attr {
+    color: #fc6a5d;
+  }
+  .hljs-number,
+  .hljs-built_in {
+    color: #d0bf69;
+  }
+  .hljs-title,
+  .hljs-function .hljs-title,
+  .hljs-section {
+    color: #6bdfff;
+  }
+  .hljs-comment,
+  .hljs-quote {
+    color: #7f8c98;
+  }
+  .hljs-type,
+  .hljs-class .hljs-title {
+    color: #a167e6;
+  }
+}

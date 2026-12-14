@@ -1,0 +1,13 @@
+node_modules/
+out/
+dist/
+release/
+.npm-cache/
+.electron-cache/
+.deploy-tmp/
+.app-data/
+*.db
+*.db-journal
+*.tsbuildinfo
+.DS_Store
+Thumbs.db

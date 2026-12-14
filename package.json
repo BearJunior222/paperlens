@@ -1,0 +1,55 @@
+{
+  "name": "paperlens",
+  "version": "1.0.0",
+  "description": "诡计之神熊二大人教你读论文",
+  "author": "BearJunior222",
+  "license": "GPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/BearJunior222/paperlens.git"
+  },
+  "homepage": "https://github.com/BearJunior222/paperlens#readme",
+  "main": "./out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev --watch",
+    "verify:brand": "node scripts/verify-xionger-guard.mjs",
+    "build": "node scripts/verify-xionger-guard.mjs && electron-vite build",
+    "preview": "electron-vite preview",
+    "dist:dir": "node scripts/verify-xionger-guard.mjs && electron-vite build && electron-builder --win --dir",
+    "deploy:desktop": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/deploy-desktop.ps1",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "sql.js": "^1.13.0",
+    "uuid": "^11.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@types/sql.js": "^1.4.9",
+    "@vitejs/plugin-react": "^4.3.4",
+    "autoprefixer": "^10.4.21",
+    "electron": "^35.1.5",
+    "electron-builder": "^26.18.0",
+    "electron-vite": "^3.1.0",
+    "highlight.js": "^11.11.1",
+    "katex": "^0.16.21",
+    "lucide-react": "^0.487.0",
+    "pdfjs-dist": "^4.10.38",
+    "postcss": "^8.5.3",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "react-markdown": "^10.1.0",
+    "rehype-highlight": "^7.0.2",
+    "rehype-katex": "^7.0.1",
+    "remark-gfm": "^4.0.1",
+    "remark-math": "^6.0.0",
+    "tailwindcss": "^3.4.17",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0",
+    "vitest": "^3.1.1",
+    "zustand": "^5.0.3"
+  }
+}

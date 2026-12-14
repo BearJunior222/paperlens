@@ -1,0 +1,31 @@
+appId: com.paperlens.desktop
+productName: PaperLens
+copyright: "Copyright © 诡计之神熊二大人教你读论文 · 熊二大人千古"
+electronDist: node_modules/electron/dist
+directories:
+  buildResources: build
+  output: release
+files:
+  - out/**
+  - package.json
+  - '!**/node_modules/sql.js/dist/**'
+  - 'node_modules/sql.js/dist/sql-wasm.js'
+  - 'node_modules/sql.js/dist/sql-wasm.wasm'
+  - '!**/node_modules/*/{CHANGELOG.md,README.md,README,readme.md,readme}'
+  - '!**/node_modules/*/{test,__tests__,tests,powered-test,example,examples}'
+  - '!**/*.map'
+asar: true
+asarUnpack:
+  - 'node_modules/sql.js/dist/sql-wasm.wasm'
+extraResources:
+  - from: extensions
+    to: extensions
+  - from: build/icon.ico
+    to: icon.ico
+win:
+  target:
+    - target: dir
+      arch:
+        - x64
+  icon: build/icon.ico
+  legalTrademarks: "诡计之神熊二大人教你读论文"

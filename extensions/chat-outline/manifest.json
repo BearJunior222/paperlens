@@ -1,0 +1,8 @@
+{
+  "id": "chat-outline",
+  "name": "对话目录索引",
+  "version": "1.0.0",
+  "description": "实时扫描已完成对话，在视角模板栏最右侧提供右上角悬浮目录索引",
+  "main": "./index.js",
+  "permissions": ["threads:read", "ai:invoke", "ui:companion", "storage:local"]
+}

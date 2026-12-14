@@ -1,0 +1,7 @@
+{
+  "id": "babeldoc-translate",
+  "name": "BabelDOC 英文文献翻译",
+  "version": "1.0.0",
+  "description": "使用独立专用翻译模型与 API，在导入未入库英文论文时后台翻译为纯中文 PDF 入库（库内不保留英文版）",
+  "permissions": ["papers:write", "process:babeldoc", "storage:local"]
+}

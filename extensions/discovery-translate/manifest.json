@@ -1,0 +1,7 @@
+{
+  "id": "discovery-translate",
+  "name": "探索论文标题与摘要翻译",
+  "version": "1.0.0",
+  "description": "在「发现论文」与「相关论文」中翻译英文论文标题与摘要并直接显示中文译文（支持原文切换与可选自动翻译）",
+  "permissions": ["discovery:read", "ai:invoke", "storage:local"]
+}
