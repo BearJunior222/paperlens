@@ -706,7 +706,7 @@ describe('BreakdownOrchestrator model routing and vision-to-text handoff', () =>
       enableFollowUpGenerator: true
     })
     const traceFile = path.join(tmpDir, 'logs', 'prompt-trace.jsonl')
-    const traceLogger = new PromptTraceLogger(traceFile, 5)
+    const traceLogger = new PromptTraceLogger(traceFile, { maxEntries: 5, includeContent: true })
     const orchestrator = new BreakdownOrchestrator(db, importer, traceLogger)
 
     db.updatePaper(paper.id, {
@@ -780,7 +780,7 @@ describe('BreakdownOrchestrator model routing and vision-to-text handoff', () =>
       })
     }
     expect(traceLogger.readRecent(20)).toHaveLength(5)
-    expect(traceLogger.readRecent(20)[4].promptMessages[0].text).toBe('entry-7')
+    expect(traceLogger.readRecent(20)[4].promptMessages?.[0]?.text).toBe('entry-7')
 
     db.close()
   })

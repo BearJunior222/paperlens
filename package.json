@@ -31,11 +31,11 @@
     "@types/sql.js": "^1.4.9",
     "@vitejs/plugin-react": "^4.3.4",
     "autoprefixer": "^10.4.21",
-    "electron": "^35.1.5",
+    "electron": "^45.7.0",
     "electron-builder": "^26.18.0",
     "electron-vite": "^3.1.0",
     "highlight.js": "^11.11.1",
-    "katex": "^0.16.21",
+    "katex": "^0.19.1",
     "lucide-react": "^0.487.0",
     "pdfjs-dist": "^4.10.38",
     "postcss": "^8.5.3",
@@ -49,7 +49,10 @@
     "tailwindcss": "^3.4.17",
     "typescript": "^5.8.2",
     "vite": "^6.2.0",
-    "vitest": "^3.1.1",
+    "vitest": "^4.1.12",
     "zustand": "^5.0.3"
+  },
+  "overrides": {
+    "katex": "^0.19.1"
   }
 }

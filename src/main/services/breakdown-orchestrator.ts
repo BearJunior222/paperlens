@@ -220,7 +220,7 @@ export class BreakdownOrchestrator {
       this.db.getPreferredProfile(requireVision)
 
     if (!profile) {
-      throw new Error('尚未配置 AI 模型，请点击右上角「模型设置」添加 OpenAI 兼容接口配置。')
+      throw new Error('尚未配置 AI 模型，请点击右上角「全局设置」添加 OpenAI 兼容接口配置。')
     }
     if (requireVision && !profile.supportsVision) {
       throw new Error(

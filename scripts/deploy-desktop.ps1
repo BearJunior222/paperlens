@@ -253,6 +253,12 @@ try {
   Write-Host "[2/5] Building production bundles (electron-vite build)..."
   Push-Location $workspaceRoot
   try {
+    if (-not (Test-Path -LiteralPath (Join-Path $workspaceRoot 'node_modules\electron\dist\electron.exe'))) {
+      Write-Host "  Fetching Electron runtime binary into node_modules/electron/dist..."
+      & node (Join-Path $workspaceRoot 'node_modules\electron\install.js')
+      if ($LASTEXITCODE -ne 0) { throw "Electron runtime download failed." }
+    }
+
     & npx electron-vite build
     if ($LASTEXITCODE -ne 0) { throw "electron-vite build failed." }
 
@@ -282,36 +288,51 @@ try {
 
   New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
 
-  # Clean old runtime files while strictly preserving TargetDir\data
-  Get-ChildItem -LiteralPath $TargetDir -Force | Where-Object { $_.Name -ne 'data' } | ForEach-Object {
-    Remove-Item -LiteralPath $_.FullName -Recurse -Force
-  }
+  # Stage & validate new build in an isolated sibling folder inside TargetDir before touching the active install
+  $stagingDir = Join-Path $TargetDir '.staging-new'
+  $rollbackDir = Join-Path $TargetDir '.rollback-prev'
+  $manifestPath = Join-Path $TargetDir '.install-manifest.json'
 
-  # Copy newly built application files into TargetDir
+  foreach ($staleDir in @($stagingDir, $rollbackDir)) {
+    if (Test-Path -LiteralPath $staleDir) {
+      Remove-Item -LiteralPath $staleDir -Recurse -Force
+    }
+  }
+  New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
+
+  # Copy newly built application files into stagingDir first
   Get-ChildItem -LiteralPath $sourceDir -Force | ForEach-Object {
-    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $TargetDir $_.Name) -Recurse -Force
+    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $stagingDir $_.Name) -Recurse -Force
   }
 
-  # Prune unused Electron locales (keep only zh-CN and en-US) and non-essential Chromium license dump
-  $localesDir = Join-Path $TargetDir 'locales'
+  # Prune unused Electron locales (keep only zh-CN and en-US) and non-essential Chromium license dump inside stagingDir
+  $localesDir = Join-Path $stagingDir 'locales'
   if (Test-Path -LiteralPath $localesDir) {
     Get-ChildItem -LiteralPath $localesDir -File | Where-Object { $_.Name -notin @('zh-CN.pak', 'en-US.pak') } | Remove-Item -Force
   }
   foreach ($trimFile in @('LICENSES.chromium.html', 'resources\default_app.asar')) {
-    $fullTrim = Join-Path $TargetDir $trimFile
+    $fullTrim = Join-Path $stagingDir $trimFile
     if (Test-Path -LiteralPath $fullTrim) {
       Remove-Item -LiteralPath $fullTrim -Force
     }
   }
 
-  # Apply Windows native lossless NTFS LZX compression to read-only app binaries (strictly excluding data/)
-  Write-Host "  Applying lossless NTFS LZX compression to app runtime binaries (preserving data/)..."
+  # Validate staged bundle integrity before swapping active installation
+  foreach ($requiredRel in @('PaperLens.exe', 'resources\app.asar')) {
+    $reqPath = Join-Path $stagingDir $requiredRel
+    if (-not (Test-Path -LiteralPath $reqPath) -or ((Get-Item -LiteralPath $reqPath).Length -le 0)) {
+      throw "Staged deployment failed integrity check: missing or empty $requiredRel"
+    }
+  }
+
+  # Apply Windows native lossless NTFS LZX compression inside stagingDir (never touching data/ or user files)
+  Write-Host "  Applying lossless NTFS LZX compression to staged runtime binaries (preserving data/)..."
   try {
-    Get-ChildItem -LiteralPath $TargetDir -File -ErrorAction SilentlyContinue | ForEach-Object {
+    Get-ChildItem -LiteralPath $stagingDir -File -ErrorAction SilentlyContinue | ForEach-Object {
       & compact.exe /c /exe:lzx $_.FullName *> $null
     }
     foreach ($subDir in @('resources', 'locales')) {
-      $subPath = Join-Path $TargetDir $subDir
+      $subPath = Join-Path $stagingDir $subDir
       if (Test-Path -LiteralPath $subPath) {
         Push-Location -LiteralPath $subPath
         try {
@@ -323,6 +344,75 @@ try {
     }
   } catch {
     Write-Host "  (Skipped NTFS LZX compression on this volume)"
+  }
+
+  $newManagedNames = @(Get-ChildItem -LiteralPath $stagingDir -Force | ForEach-Object { $_.Name })
+
+  # Determine previous install-managed entries (prefer .install-manifest.json; fallback to known runtime entries)
+  $knownLegacyManaged = @(
+    'PaperLens.exe', 'resources', 'locales', 'chrome_100_percent.pak', 'chrome_200_percent.pak',
+    'd3dcompiler_47.dll', 'ffmpeg.dll', 'icudtl.dat', 'libEGL.dll', 'libGLESv2.dll',
+    'LICENSE.electron.txt', 'LICENSES.chromium.html', 'resources.pak', 'snapshot_blob.bin',
+    'v8_context_snapshot.bin', 'vk_swiftshader.dll', 'vk_swiftshader_icd.json', 'vulkan-1.dll', 'version'
+  )
+  $oldManagedNames = @()
+  if (Test-Path -LiteralPath $manifestPath) {
+    try {
+      $manifestObj = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($manifestObj.managedEntries) {
+        $oldManagedNames = @($manifestObj.managedEntries)
+      }
+    } catch {
+      $oldManagedNames = @()
+    }
+  }
+  $entriesToReplace = @($oldManagedNames + $knownLegacyManaged + $newManagedNames | Where-Object {
+    $_ -and ($_ -ne 'data') -and ($_ -ne '.staging-new') -and ($_ -ne '.rollback-prev') -and ($_ -ne '.install-manifest.json')
+  } | Select-Object -Unique)
+
+  # Manifest-scoped atomic swap with automatic rollback on failure (preserves data/ and any user-placed files)
+  New-Item -ItemType Directory -Force -Path $rollbackDir | Out-Null
+  $movedToRollback = @()
+  $movedToLive = @()
+  try {
+    foreach ($name in $entriesToReplace) {
+      $existingPath = Join-Path $TargetDir $name
+      if (Test-Path -LiteralPath $existingPath) {
+        Move-Item -LiteralPath $existingPath -Destination (Join-Path $rollbackDir $name) -Force
+        $movedToRollback += $name
+      }
+    }
+    foreach ($name in $newManagedNames) {
+      Move-Item -LiteralPath (Join-Path $stagingDir $name) -Destination (Join-Path $TargetDir $name) -Force
+      $movedToLive += $name
+    }
+    $manifestPayload = @{
+      schemaVersion  = 1
+      updatedAt      = (Get-Date).ToString('o')
+      managedEntries = $newManagedNames
+    } | ConvertTo-Json -Depth 4
+    [System.IO.File]::WriteAllText($manifestPath, $manifestPayload, [System.Text.UTF8Encoding]::new($false))
+  } catch {
+    Write-Host "  [Rollback] Deployment swap failed ($($_.Exception.Message)); restoring previous version..." -ForegroundColor Yellow
+    foreach ($name in $movedToLive) {
+      $livePath = Join-Path $TargetDir $name
+      if (Test-Path -LiteralPath $livePath) {
+        Remove-Item -LiteralPath $livePath -Recurse -Force -ErrorAction SilentlyContinue
+      }
+    }
+    foreach ($name in $movedToRollback) {
+      $backupPath = Join-Path $rollbackDir $name
+      if (Test-Path -LiteralPath $backupPath) {
+        Move-Item -LiteralPath $backupPath -Destination (Join-Path $TargetDir $name) -Force -ErrorAction SilentlyContinue
+      }
+    }
+    throw
+  } finally {
+    foreach ($tempSwapDir in @($stagingDir, $rollbackDir)) {
+      if (Test-Path -LiteralPath $tempSwapDir) {
+        Remove-Item -LiteralPath $tempSwapDir -Recurse -Force -ErrorAction SilentlyContinue
+      }
+    }
   }
 
   # First-time non-destructive migration of existing .app-data/ into TargetDir\data\

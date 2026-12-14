@@ -147,13 +147,82 @@ export function hasActivePythonProcesses(): boolean {
   return activeChildren.size > 0
 }
 
+const SAFE_PYTHON_ENV_KEYS = [
+  'PATH',
+  'Path',
+  'SYSTEMROOT',
+  'SystemRoot',
+  'WINDIR',
+  'windir',
+  'COMSPEC',
+  'ComSpec',
+  'PATHEXT',
+  'OS',
+  'NUMBER_OF_PROCESSORS',
+  'PROCESSOR_ARCHITECTURE',
+  'PROCESSOR_IDENTIFIER',
+  'CUDA_VISIBLE_DEVICES',
+  'CUDA_PATH',
+  'CUDA_HOME',
+  'CONDA_PREFIX',
+  'CONDA_DEFAULT_ENV',
+  'VIRTUAL_ENV',
+  'LD_LIBRARY_PATH',
+  'LANG',
+  'LC_ALL'
+] as const
+
+/**
+ * Builds a minimal, allowlisted environment for local Python execution so sensitive host
+ * credentials (e.g. OPENAI_API_KEY, GITHUB_TOKEN, AWS_*) are never leaked to AI-generated code.
+ */
+export function buildMinimalPythonEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  runDir: string,
+  extraEnv?: Record<string, string>
+): NodeJS.ProcessEnv {
+  const safe: NodeJS.ProcessEnv = {}
+  for (const key of SAFE_PYTHON_ENV_KEYS) {
+    const val = baseEnv[key]
+    if (typeof val === 'string' && val.length > 0) {
+      safe[key] = val
+    }
+  }
+  safe.TEMP = runDir
+  safe.TMP = runDir
+  safe.MPLCONFIGDIR = runDir
+  safe.PYTHONIOENCODING = 'utf-8'
+  safe.PYTHONUTF8 = '1'
+  if (extraEnv) {
+    for (const [k, v] of Object.entries(extraEnv)) {
+      safe[k] = v
+    }
+  }
+  return safe
+}
+
+function killChildTree(child: ChildProcess): void {
+  const pid = child.pid
+  if (process.platform === 'win32' && typeof pid === 'number' && pid > 0) {
+    try {
+      spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore'
+      })
+    } catch {
+      // Fallback below
+    }
+  }
+  try {
+    child.kill('SIGTERM')
+  } catch {
+    // Ignore already exited child
+  }
+}
+
 export function cleanupActivePythonProcesses(): void {
   for (const child of activeChildren) {
-    try {
-      child.kill('SIGTERM')
-    } catch {
-      // Ignore already exited child
-    }
+    killChildTree(child)
   }
   activeChildren.clear()
 }
@@ -219,7 +288,7 @@ export async function runLocalPythonCode(params: {
     return {
       ok: false,
       stdout: '',
-      stderr: '尚未配置 Python 路径，请在「设置 → 精读偏好 & Python 环境」中配置。',
+      stderr: '尚未配置 Python 路径，请在「设置 → 通用 → 环境配置」中配置。',
       exitCode: -1,
       durationMs: 0
     }
@@ -242,8 +311,7 @@ export async function runLocalPythonCode(params: {
   fs.writeFileSync(scriptPath, code, 'utf8')
   fs.writeFileSync(path.join(runDir, 'sitecustomize.py'), PYTHON_CHART_HOOK_SCRIPT, 'utf8')
 
-  const existingPyPath = process.env.PYTHONPATH
-  const mergedPyPath = existingPyPath ? `${runDir}${path.delimiter}${existingPyPath}` : runDir
+  const mergedPyPath = runDir
 
   try {
     const result = await executeProcess(trimmedPath, ['-u', scriptPath], runDir, timeoutMs, {
@@ -280,22 +348,13 @@ function executeProcess(
       cwd,
       shell: false,
       windowsHide: true,
-      env: {
-        ...process.env,
-        PYTHONIOENCODING: 'utf-8',
-        PYTHONUTF8: '1',
-        ...(extraEnv ?? {})
-      }
+      env: buildMinimalPythonEnv(process.env, cwd, extraEnv)
     })
     activeChildren.add(child)
 
     const timer = setTimeout(() => {
       timedOut = true
-      try {
-        child.kill('SIGTERM')
-      } catch {
-        // Ignore
-      }
+      killChildTree(child)
     }, timeoutMs)
 
     const finish = (exitCode: number | null, extraErr?: string) => {

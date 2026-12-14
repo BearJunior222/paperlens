@@ -2,7 +2,8 @@ import fs from 'fs'
 import path from 'path'
 import { app, BrowserWindow, dialog, Menu, nativeTheme, safeStorage, shell } from 'electron'
 import { APP_BRAND_TITLE } from '@shared/brand'
-import { PaperLensDatabase, type SecretCipher } from './db/database'
+import { PaperLensDatabase } from './db/database'
+import { createHardenedCipher } from './services/secret-cipher'
 import { PaperImporter } from './services/paper-importer'
 import { BreakdownOrchestrator } from './services/breakdown-orchestrator'
 import { PromptTraceLogger } from './services/prompt-trace-logger'
@@ -101,40 +102,20 @@ if (!gotSingleInstanceLock) {
   })
 }
 
-function createCipher(): SecretCipher {
-  return {
-    encrypt(plain: string): string {
-      if (!plain) return ''
-      try {
-        if (safeStorage.isEncryptionAvailable()) {
-          return `enc:${safeStorage.encryptString(plain).toString('base64')}`
-        }
-      } catch {
-        // Fallback below
-      }
-      return `b64:${Buffer.from(plain, 'utf8').toString('base64')}`
-    },
-    decrypt(encoded: string): string {
-      if (!encoded) return ''
-      if (encoded.startsWith('enc:')) {
-        try {
-          if (safeStorage.isEncryptionAvailable()) {
-            return safeStorage.decryptString(Buffer.from(encoded.slice(4), 'base64'))
-          }
-        } catch {
-          return ''
-        }
-      }
-      if (encoded.startsWith('b64:')) {
-        return Buffer.from(encoded.slice(4), 'base64').toString('utf8')
-      }
-      try {
-        return Buffer.from(encoded, 'base64').toString('utf8')
-      } catch {
-        return encoded
-      }
+function createCipher() {
+  let warned = false
+  return createHardenedCipher(safeStorage, (reason) => {
+    if (warned) return
+    warned = true
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      dialog.showMessageBox(mainWindow, {
+        type: 'warning',
+        title: '密钥安全存储提醒',
+        message: '当前系统安全加密不可用',
+        detail: `${reason}。程序不会以明文或 Base64 落盘保存密钥，重启后需重新填写。`
+      }).catch(() => {})
     }
-  }
+  })
 }
 
 function createWindow(): void {
@@ -162,7 +143,7 @@ function createWindow(): void {
       preload: path.join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false
+      sandbox: true
     }
   })
 
@@ -173,9 +154,43 @@ function createWindow(): void {
     }
   })
 
+  const isSafeExternalUrl = (rawUrl: string): boolean => {
+    try {
+      const parsed = new URL(rawUrl)
+      return parsed.protocol === 'https:' || parsed.protocol === 'http:'
+    } catch {
+      return false
+    }
+  }
+
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url)
+    if (isSafeExternalUrl(url)) {
+      void shell.openExternal(url)
+    }
     return { action: 'deny' }
+  })
+
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    const devOrigin = process.env.ELECTRON_RENDERER_URL
+      ? new URL(process.env.ELECTRON_RENDERER_URL).origin
+      : null
+    try {
+      const parsed = new URL(url)
+      const isAppOrigin =
+        (devOrigin && parsed.origin === devOrigin) ||
+        (!devOrigin && parsed.protocol === 'file:')
+      if (isAppOrigin) return
+    } catch {
+      // Invalid URL: block navigation below
+    }
+    event.preventDefault()
+    if (isSafeExternalUrl(url)) {
+      void shell.openExternal(url)
+    }
+  })
+
+  mainWindow.webContents.on('will-attach-webview', (event) => {
+    event.preventDefault()
   })
 
   // Keep Electron UI shell zoom fixed at 100% so Ctrl+0 / Ctrl+= / Ctrl+- control PDF zoom directly

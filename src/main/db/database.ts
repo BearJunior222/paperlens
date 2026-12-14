@@ -47,6 +47,7 @@ import { resolveShortcuts, type ShortcutMap } from '@shared/shortcuts'
 export interface SecretCipher {
   encrypt(plain: string): string
   decrypt(encoded: string): string
+  needsMigration?(encoded: string): boolean
 }
 
 const passthroughCipher: SecretCipher = {
@@ -89,6 +90,81 @@ function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
 
 const CURRENT_SCHEMA_VERSION = 6
 const MAX_BACKUPS = 3
+const PERSIST_RETRY_DELAYS_MS = [25, 60, 120, 250] as const
+
+function syncSleepMs(ms: number): void {
+  if (ms <= 0) return
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+  } catch {
+    const end = Date.now() + ms
+    while (Date.now() < end) {
+      // Fallback short spin if SharedArrayBuffer is unavailable
+    }
+  }
+}
+
+export interface PersistAtomicHooks {
+  renameSync?: (oldPath: string, newPath: string) => void
+  sleepMs?: (ms: number) => void
+  retryDelaysMs?: readonly number[]
+}
+
+/**
+ * Atomically writes SQLite buffer via temp file + bounded backoff rename retries.
+ * If the target DB remains locked across all retries, preserves a recoverable
+ * `.pending-<timestamp>.db` copy instead of overwriting the live DB file in place.
+ */
+export function persistBufferAtomically(
+  dbPath: string,
+  buf: Buffer,
+  seq: number,
+  hooks?: PersistAtomicHooks
+): void {
+  const renameFn = hooks?.renameSync ?? fs.renameSync
+  const sleepFn = hooks?.sleepMs ?? syncSleepMs
+  const delays = hooks?.retryDelaysMs ?? PERSIST_RETRY_DELAYS_MS
+  const tmpPath = `${dbPath}.${process.pid}.${seq}.tmp`
+  fs.writeFileSync(tmpPath, buf)
+
+  let lastLockErr: unknown = null
+  const totalAttempts = delays.length + 1
+  for (let attempt = 0; attempt < totalAttempts; attempt++) {
+    try {
+      renameFn(tmpPath, dbPath)
+      return
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') {
+        try {
+          fs.rmSync(tmpPath, { force: true })
+        } catch {
+          // Ignore cleanup failure
+        }
+        throw err
+      }
+      lastLockErr = err
+      if (attempt < delays.length) {
+        sleepFn(delays[attempt])
+      }
+    }
+  }
+
+  // Never overwrite dbPath in place when locked; preserve recoverable snapshot and report clearly
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+  const pendingPath = `${dbPath}.pending-${stamp}.db`
+  try {
+    fs.renameSync(tmpPath, pendingPath)
+  } catch {
+    // Keep tmpPath on disk as fallback recovery copy
+  }
+  const recoveryFile = fs.existsSync(pendingPath) ? pendingPath : tmpPath
+  throw new Error(
+    `数据库文件被占用导致落盘重试失败，原主库未被破坏；最新快照已保留至 ${recoveryFile}（${
+      lastLockErr instanceof Error ? lastLockErr.message : String(lastLockErr)
+    }）`
+  )
+}
 
 export class PaperLensDatabase {
   private db!: Database
@@ -115,7 +191,62 @@ export class PaperLensDatabase {
     }
     this.db.run('PRAGMA foreign_keys = ON;')
     this.migrateSchema(existed)
+    this.migrateLegacySecrets()
     this.persist()
+  }
+
+  private migrateLegacySecrets(): void {
+    if (typeof this.cipher.needsMigration !== 'function') return
+    let migratedCount = 0
+
+    // 1. Upgrade legacy b64:/plaintext model profile keys to OS-encrypted enc:
+    const profiles = this.queryAll<{ id: string; api_key_enc: string }>(
+      'SELECT id, api_key_enc FROM model_profiles'
+    )
+    for (const row of profiles) {
+      if (row.api_key_enc && this.cipher.needsMigration(row.api_key_enc)) {
+        const plain = this.cipher.decrypt(row.api_key_enc)
+        if (plain) {
+          const upgraded = this.cipher.encrypt(plain)
+          if (upgraded.startsWith('enc:')) {
+            const stmt = this.db.prepare('UPDATE model_profiles SET api_key_enc = ? WHERE id = ?')
+            stmt.run([upgraded, row.id])
+            stmt.free()
+            migratedCount += 1
+          }
+        }
+      }
+    }
+
+    // 2. Upgrade legacy BabelDOC plugin API key if present
+    const babelStored = this.getPluginData<Record<string, unknown>>(
+      'babeldoc-translate',
+      'config',
+      {}
+    )
+    const rawKey = typeof babelStored.apiKeyEnc === 'string' ? babelStored.apiKeyEnc : ''
+    if (rawKey && this.cipher.needsMigration(rawKey)) {
+      const plain = this.cipher.decrypt(rawKey)
+      if (plain) {
+        const upgraded = this.cipher.encrypt(plain)
+        if (upgraded.startsWith('enc:')) {
+          const stmt = this.db.prepare(
+            'INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+          )
+          stmt.run([
+            'ext:babeldoc-translate:config',
+            JSON.stringify({ ...babelStored, apiKeyEnc: upgraded })
+          ])
+          stmt.free()
+          migratedCount += 1
+        }
+      }
+    }
+
+    // Physically scrub legacy b64: bytes from freed SQLite B-tree pages after secret migration
+    if (migratedCount > 0) {
+      this.db.run('VACUUM;')
+    }
   }
 
   getSchemaVersion(): number {
@@ -359,40 +490,7 @@ export class PaperLensDatabase {
 
   private persist(): void {
     const buf = Buffer.from(this.db.export())
-    const tmpPath = `${this.dbPath}.${process.pid}.${++this.persistSeq}.tmp`
-    fs.writeFileSync(tmpPath, buf)
-
-    let renamed = false
-    for (let attempt = 0; attempt < 4; attempt++) {
-      try {
-        fs.renameSync(tmpPath, this.dbPath)
-        renamed = true
-        break
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException)?.code
-        if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') {
-          try {
-            fs.rmSync(tmpPath, { force: true })
-          } catch {
-            // Ignore cleanup failure
-          }
-          throw err
-        }
-      }
-    }
-
-    if (!renamed) {
-      // Transient Windows file-lock fallback (e.g., Defender scanning): write in place and remove temp file
-      try {
-        fs.writeFileSync(this.dbPath, buf)
-      } finally {
-        try {
-          fs.rmSync(tmpPath, { force: true })
-        } catch {
-          // Ignore cleanup failure
-        }
-      }
-    }
+    persistBufferAtomically(this.dbPath, buf, ++this.persistSeq)
   }
 
   private queryAll<T extends Record<string, unknown>>(sql: string, params: unknown[] = []): T[] {

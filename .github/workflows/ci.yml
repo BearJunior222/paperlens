@@ -22,6 +22,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Audit production dependencies
+        run: npm audit --omit=dev
+
       - name: Verify Xionger brand guard
         run: npm run verify:brand
 
@@ -30,3 +33,20 @@ jobs:
 
       - name: Run unit tests
         run: npm test
+
+      - name: Production build check
+        run: npm run build
+
+      - name: Verify Windows packaging output
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'node_modules/electron/dist/electron.exe')) {
+            node node_modules/electron/install.js
+          }
+          npx electron-builder --win --dir
+          foreach ($req in @('release/win-unpacked/PaperLens.exe', 'release/win-unpacked/resources/app.asar', 'release/win-unpacked/resources/icon.ico')) {
+            if (-not (Test-Path $req) -or ((Get-Item $req).Length -le 0)) {
+              throw "Missing or empty packaged artifact: $req"
+            }
+          }
+          Write-Host "Packaged Windows artifacts verified successfully."

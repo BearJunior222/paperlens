@@ -756,7 +756,7 @@ export class PaperImporter {
         const directRel = path.join(this.libraryRoot, paperId, normalizedRel)
         if (fs.existsSync(directRel)) return directRel
       }
-      const byBaseName = path.join(this.libraryRoot, paperId, 'snips', path.basename(imagePath))
+      const byBaseName = path.join(this.libraryRoot, paperId, 'snips', path.posix.basename(normalizedRel))
       if (fs.existsSync(byBaseName)) return byBaseName
     }
     return fs.existsSync(imagePath) ? imagePath : null

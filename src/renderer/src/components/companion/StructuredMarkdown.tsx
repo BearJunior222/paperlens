@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
@@ -164,8 +165,21 @@ const CodePreBlock: React.FC<{
 }> = ({ children, streaming, onSendPythonResult }) => {
   const [copied, setCopied] = useState(false)
   const [running, setRunning] = useState(false)
+  const [confirmRunOpen, setConfirmRunOpen] = useState(false)
   const [runResult, setRunResult] = useState<PythonRunResult | null>(null)
   const [zoomedImage, setZoomedImage] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!confirmRunOpen) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        setConfirmRunOpen(false)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [confirmRunOpen])
 
   useEffect(() => {
     if (!zoomedImage) return
@@ -208,8 +222,9 @@ const CodePreBlock: React.FC<{
     setTimeout(() => setCopied(false), 1500)
   }
 
-  const handleRunPython = async () => {
+  const executeRunPython = async () => {
     if (running || !rawCode.trim()) return
+    setConfirmRunOpen(false)
     setRunning(true)
     setRunResult(null)
     try {
@@ -238,10 +253,10 @@ const CodePreBlock: React.FC<{
           {isPython && !streaming && (
             <button
               type="button"
-              onClick={() => void handleRunPython()}
+              onClick={() => setConfirmRunOpen(true)}
               disabled={running}
               className="flex h-6 items-center gap-1 rounded-full bg-apple-success-fill px-2.5 text-[11px] font-medium text-white shadow-sm transition hover:opacity-90 disabled:opacity-50"
-              title="使用本机配置好的 Python (PyTorch) 环境运行此代码块"
+              title="使用本机配置好的 Python (PyTorch) 环境运行此代码块（运行前需人工确认代码安全）"
             >
               {running ? (
                 <Loader2 className="h-3 w-3 animate-spin" />
@@ -269,6 +284,54 @@ const CodePreBlock: React.FC<{
       <pre className="!my-0 !rounded-none !border-0 !bg-apple-content !p-3 overflow-x-auto text-[12px]">
         {children}
       </pre>
+
+      {confirmRunOpen &&
+        createPortal(
+          <div
+            onClick={(e) => {
+              e.stopPropagation()
+              setConfirmRunOpen(false)
+            }}
+            className="apple-backdrop fixed inset-0 z-[70] flex items-center justify-center p-4 pt-12"
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="确认本机运行 Python 代码"
+              onClick={(e) => e.stopPropagation()}
+              className="apple-sheet flex max-h-[80vh] w-full max-w-[540px] flex-col overflow-hidden rounded-[22px] p-5 text-apple-primary"
+            >
+              <h3 className="text-[15px] font-semibold tracking-[-0.015em]">
+                确认在本机 Python 环境中运行代码？
+              </h3>
+              <p className="mt-1.5 text-[12.5px] leading-relaxed text-apple-label-secondary">
+                代码将在独立临时目录与最小环境变量下运行（已隔离宿主敏感环境变量、默认 25 秒超时），但仍以当前系统用户权限执行。请先检查下方代码确认安全后再运行：
+              </p>
+              <pre className="mt-3 max-h-60 overflow-auto rounded-xl border border-apple-separator bg-apple-window p-3 font-mono text-[11.5px] leading-relaxed text-apple-primary">
+                {rawCode.trim()}
+              </pre>
+              <div className="mt-4 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  autoFocus
+                  onClick={() => setConfirmRunOpen(false)}
+                  className="apple-btn-secondary h-8 rounded-full px-4 text-[12.5px] font-medium"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void executeRunPython()}
+                  className="flex h-8 items-center gap-1.5 rounded-full bg-apple-success-fill px-4 text-[12.5px] font-medium text-white shadow-sm transition hover:opacity-90"
+                >
+                  <Play className="h-3 w-3 fill-current" />
+                  确认运行
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
 
       {runResult && (
         <div

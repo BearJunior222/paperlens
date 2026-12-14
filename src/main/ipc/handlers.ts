@@ -1,6 +1,13 @@
 import fs from 'fs'
 import path from 'path'
-import { dialog, ipcMain, session, shell, type BrowserWindow } from 'electron'
+import {
+  dialog,
+  ipcMain,
+  session,
+  shell,
+  type BrowserWindow,
+  type IpcMainInvokeEvent
+} from 'electron'
 import type {
   AddAttachmentInput,
   AppSettings,
@@ -78,6 +85,26 @@ export function registerIpcHandlers(params: {
 }): { cleanup: () => void } {
   const { getWindow, db, importer, orchestrator, dataRoot, extensionsDir } = params
 
+  const assertTrustedSender = (event: IpcMainInvokeEvent): void => {
+    const win = getWindow()
+    if (!win || win.isDestroyed() || event.sender !== win.webContents) {
+      throw new Error('已拒绝来自未授权窗口的 IPC 调用')
+    }
+    if (event.senderFrame && event.senderFrame !== win.webContents.mainFrame) {
+      throw new Error('已拒绝来自非主框架的 IPC 调用')
+    }
+  }
+
+  const registerIpc = <Args extends unknown[], R>(
+    channel: string,
+    listener: (event: IpcMainInvokeEvent, ...args: Args) => R
+  ): void => {
+    ipcMain.handle(channel, (event, ...args) => {
+      assertTrustedSender(event)
+      return listener(event, ...(args as Args))
+    })
+  }
+
   const babeldocQueue = new BabelDocTranslationQueue({
     db,
     importer,
@@ -107,34 +134,34 @@ export function registerIpcHandlers(params: {
 
   // ---- Projects ----
 
-  ipcMain.handle('projects:list', () => db.listProjects())
+  registerIpc('projects:list', () => db.listProjects())
 
-  ipcMain.handle('projects:save', (_e, input: SaveProjectInput) => db.saveProject(input))
+  registerIpc('projects:save', (_e, input: SaveProjectInput) => db.saveProject(input))
 
-  ipcMain.handle('projects:delete', (_e, projectId: string) => {
+  registerIpc('projects:delete', (_e, projectId: string) => {
     db.deleteProject(projectId)
     return true
   })
 
   // ---- Project Folders ----
 
-  ipcMain.handle('folders:list', (_e, projectId?: string) => db.listProjectFolders(projectId))
+  registerIpc('folders:list', (_e, projectId?: string) => db.listProjectFolders(projectId))
 
-  ipcMain.handle('folders:save', (_e, input: SaveProjectFolderInput) => db.saveProjectFolder(input))
+  registerIpc('folders:save', (_e, input: SaveProjectFolderInput) => db.saveProjectFolder(input))
 
-  ipcMain.handle('folders:delete', (_e, folderId: string) => db.deleteProjectFolder(folderId))
+  registerIpc('folders:delete', (_e, folderId: string) => db.deleteProjectFolder(folderId))
 
   // ---- Papers ----
 
-  ipcMain.handle('papers:list', () => db.listPapers())
+  registerIpc('papers:list', () => db.listPapers())
 
-  ipcMain.handle('papers:search-library', (_e, query: string) => db.searchLibraryPapers(query))
+  registerIpc('papers:search-library', (_e, query: string) => db.searchLibraryPapers(query))
 
-  ipcMain.handle('papers:get', (_e, paperId: string) => db.getPaper(paperId))
+  registerIpc('papers:get', (_e, paperId: string) => db.getPaper(paperId))
 
-  ipcMain.handle('papers:mark-read', (_e, paperId: string) => db.markPaperRead(paperId))
+  registerIpc('papers:mark-read', (_e, paperId: string) => db.markPaperRead(paperId))
 
-  ipcMain.handle(
+  registerIpc(
     'papers:open-local-dialog',
     async (_e, projectId?: string | null, folderId?: string | null) => {
       const win = getWindow()
@@ -176,7 +203,7 @@ export function registerIpcHandlers(params: {
     }
   )
 
-  ipcMain.handle('papers:pick-folder-dialog', async () => {
+  registerIpc('papers:pick-folder-dialog', async () => {
     const win = getWindow()
     const dialogOptions: Electron.OpenDialogOptions = {
       title: '选择要导入的文件夹（仅导入其中的 PDF）',
@@ -197,11 +224,11 @@ export function registerIpcHandlers(params: {
     return inspectLocalPathsForImport(result.filePaths)
   })
 
-  ipcMain.handle('papers:inspect-paths', (_e, paths: string[]) => {
+  registerIpc('papers:inspect-paths', (_e, paths: string[]) => {
     return inspectLocalPathsForImport(Array.isArray(paths) ? paths : [])
   })
 
-  ipcMain.handle(
+  registerIpc(
     'papers:import-paths',
     (
       _e,
@@ -220,7 +247,7 @@ export function registerIpcHandlers(params: {
     }
   )
 
-  ipcMain.handle(
+  registerIpc(
     'papers:attach-local-for-meta',
     async (
       _e,
@@ -260,7 +287,7 @@ export function registerIpcHandlers(params: {
     }
   )
 
-  ipcMain.handle(
+  registerIpc(
     'papers:import-buffer',
     (
       _e,
@@ -292,7 +319,7 @@ export function registerIpcHandlers(params: {
     }
   )
 
-  ipcMain.handle(
+  registerIpc(
     'papers:import-identifier',
     async (_e, identifier: string, projectId?: string | null, folderId?: string | null) => {
       try {
@@ -310,7 +337,7 @@ export function registerIpcHandlers(params: {
     }
   )
 
-  ipcMain.handle('papers:read-pdf', (_e, paperId: string) => {
+  registerIpc('papers:read-pdf', (_e, paperId: string) => {
     const paper = db.getPaper(paperId)
     const pdfPath = paper ? importer.resolvePaperPdfPath(paper.id, paper.filePath) : null
     if (!paper || !pdfPath) {
@@ -320,7 +347,7 @@ export function registerIpcHandlers(params: {
     return new Uint8Array(buf)
   })
 
-  ipcMain.handle(
+  registerIpc(
     'papers:update-meta',
     (
       _e,
@@ -344,7 +371,7 @@ export function registerIpcHandlers(params: {
     }
   )
 
-  ipcMain.handle(
+  registerIpc(
     'papers:batch-move',
     (
       _e,
@@ -358,26 +385,26 @@ export function registerIpcHandlers(params: {
     }
   )
 
-  ipcMain.handle('papers:analyze-structure', async (_e, paperId: string) => {
+  registerIpc('papers:analyze-structure', async (_e, paperId: string) => {
     return analyzePaperStructureLight(db, paperId)
   })
 
-  ipcMain.handle('papers:generate-digest', async (_e, paperId: string) => {
+  registerIpc('papers:generate-digest', async (_e, paperId: string) => {
     return generatePaperDigest(db, paperId)
   })
 
-  ipcMain.handle('papers:discover-search', async (_e, input: DiscoverySearchInput) => {
+  registerIpc('papers:discover-search', async (_e, input: DiscoverySearchInput) => {
     return searchAcademicPapers(db, input)
   })
 
-  ipcMain.handle(
+  registerIpc(
     'papers:discover-related',
     async (_e, paperId: string, manualQuery?: string, forceRefresh?: boolean) => {
       return findRelatedPapersForLocalPaper(db, paperId, manualQuery, Boolean(forceRefresh))
     }
   )
 
-  ipcMain.handle(
+  registerIpc(
     'papers:import-discovered',
     async (
       _e,
@@ -400,7 +427,7 @@ export function registerIpcHandlers(params: {
     }
   )
 
-  ipcMain.handle('papers:export-markdown', async (_e, input: ExportMarkdownInput) => {
+  registerIpc('papers:export-markdown', async (_e, input: ExportMarkdownInput) => {
     const win = getWindow()
     const opts: Electron.OpenDialogOptions = {
       title: '选择 Obsidian / Markdown 笔记保存目录',
@@ -424,7 +451,7 @@ export function registerIpcHandlers(params: {
     return result
   })
 
-  ipcMain.handle('papers:download-pdf', async (_e, paperId: string) => {
+  registerIpc('papers:download-pdf', async (_e, paperId: string) => {
     const paper = db.getPaper(paperId)
     if (!paper) {
       throw new Error('找不到对应的文献记录')
@@ -448,7 +475,7 @@ export function registerIpcHandlers(params: {
     return { filePath, savedCount: 1 }
   })
 
-  ipcMain.handle('papers:batch-download-pdf', async (_e, paperIds: string[]) => {
+  registerIpc('papers:batch-download-pdf', async (_e, paperIds: string[]) => {
     const uniqueIds = Array.from(new Set((Array.isArray(paperIds) ? paperIds : []).filter(Boolean)))
     if (uniqueIds.length === 0) {
       return { canceled: true, savedCount: 0 }
@@ -476,7 +503,7 @@ export function registerIpcHandlers(params: {
     }
   })
 
-  ipcMain.handle('papers:download-discovered-pdf', async (_e, item: DiscoveryPaperItem) => {
+  registerIpc('papers:download-discovered-pdf', async (_e, item: DiscoveryPaperItem) => {
     const win = getWindow()
     const fileName = sanitizePdfFileName(item.title, item.arxivId ?? 'paper')
     const lastDir = db.getLastPdfSaveDir()
@@ -496,14 +523,14 @@ export function registerIpcHandlers(params: {
     return { filePath, savedCount: 1 }
   })
 
-  ipcMain.handle('shell:show-in-folder', (_e, filePath: string) => {
+  registerIpc('shell:show-in-folder', (_e, filePath: string) => {
     if (filePath && fs.existsSync(filePath)) {
       shell.showItemInFolder(filePath)
     }
     return true
   })
 
-  ipcMain.handle('shell:open-external', async (_e, url: string) => {
+  registerIpc('shell:open-external', async (_e, url: string) => {
     if (typeof url === 'string' && /^https?:\/\//i.test(url.trim())) {
       await shell.openExternal(url.trim())
     }
@@ -564,7 +591,7 @@ export function registerIpcHandlers(params: {
     return { deletedIds, failed }
   }
 
-  ipcMain.handle('papers:delete', async (_e, paperId: string) => {
+  registerIpc('papers:delete', async (_e, paperId: string) => {
     const result = await deletePapersWithTrash([paperId])
     if (result.failed.length > 0) {
       throw new Error(
@@ -574,15 +601,15 @@ export function registerIpcHandlers(params: {
     return true
   })
 
-  ipcMain.handle('papers:delete-batch', async (_e, paperIds: string[]) => {
+  registerIpc('papers:delete-batch', async (_e, paperIds: string[]) => {
     return deletePapersWithTrash(paperIds)
   })
 
-  ipcMain.handle('papers:has-index', (_e, paperId: string) => db.hasPaperIndex(paperId))
+  registerIpc('papers:has-index', (_e, paperId: string) => db.hasPaperIndex(paperId))
 
-  ipcMain.handle('papers:get-pages', (_e, paperId: string) => db.getPaperPages(paperId))
+  registerIpc('papers:get-pages', (_e, paperId: string) => db.getPaperPages(paperId))
 
-  ipcMain.handle(
+  registerIpc(
     'papers:save-index',
     (
       _e,
@@ -605,11 +632,11 @@ export function registerIpcHandlers(params: {
 
   // ---- Threads & Messages ----
 
-  ipcMain.handle('threads:list', (_e, paperId: string) => {
+  registerIpc('threads:list', (_e, paperId: string) => {
     return db.listThreads(paperId).map(hydrateThread)
   })
 
-  ipcMain.handle('threads:create', (_e, input: CreateThreadInput) => {
+  registerIpc('threads:create', (_e, input: CreateThreadInput) => {
     let imagePath: string | null = null
     if (input.selectionType === 'region' && input.imageDataUrl) {
       imagePath = importer.saveSnipImage(input.paperId, input.imageDataUrl)
@@ -618,7 +645,7 @@ export function registerIpcHandlers(params: {
     return hydrateThread(created)
   })
 
-  ipcMain.handle(
+  registerIpc(
     'threads:update',
     (
       _e,
@@ -637,7 +664,7 @@ export function registerIpcHandlers(params: {
     }
   )
 
-  ipcMain.handle('threads:delete', (_e, threadId: string) => {
+  registerIpc('threads:delete', (_e, threadId: string) => {
     orchestrator.abortFollowUpTasksForThread(threadId)
     const existing = db.getThread(threadId)
     const attachments = db.listThreadAttachments(threadId)
@@ -659,11 +686,11 @@ export function registerIpcHandlers(params: {
     return true
   })
 
-  ipcMain.handle('threads:messages', (_e, threadId: string) => {
+  registerIpc('threads:messages', (_e, threadId: string) => {
     return db.listThreadMessages(threadId)
   })
 
-  ipcMain.handle('threads:add-attachment', (_e, input: AddAttachmentInput) => {
+  registerIpc('threads:add-attachment', (_e, input: AddAttachmentInput) => {
     let imagePath: string | null = null
     if (input.selectionType === 'region' && input.imageDataUrl) {
       imagePath = importer.saveSnipImage(input.paperId, input.imageDataUrl)
@@ -672,7 +699,7 @@ export function registerIpcHandlers(params: {
     return hydrateAttachment(created)
   })
 
-  ipcMain.handle('threads:delete-attachment', (_e, attachmentId: string) => {
+  registerIpc('threads:delete-attachment', (_e, attachmentId: string) => {
     const existing = db.getAttachment(attachmentId)
     db.deleteThreadAttachment(attachmentId)
     const resolvedAttImg = existing
@@ -686,9 +713,9 @@ export function registerIpcHandlers(params: {
 
   // ---- App Settings & Local Python (PyTorch) Runner ----
 
-  ipcMain.handle('settings:get', () => db.getAppSettings())
+  registerIpc('settings:get', () => db.getAppSettings())
 
-  ipcMain.handle('settings:save', (_e, patch: Partial<AppSettings>) => {
+  registerIpc('settings:save', (_e, patch: Partial<AppSettings>) => {
     const saved = db.saveAppSettings(patch)
     if (patch.followUpSuggestionsEnabled === false) {
       orchestrator.abortAllFollowUpTasks()
@@ -698,12 +725,12 @@ export function registerIpcHandlers(params: {
 
   // ---- Extensions ----
 
-  ipcMain.handle('extensions:list', () => {
+  registerIpc('extensions:list', () => {
     const { enabledExtensions } = db.getAppSettings()
     return scanExtensions(extensionsDir, enabledExtensions)
   })
 
-  ipcMain.handle(
+  registerIpc(
     'extensions:toggle',
     (_e, payload: { id: string; enabled: boolean }) => {
       const current = db.getAppSettings().enabledExtensions
@@ -713,13 +740,13 @@ export function registerIpcHandlers(params: {
     }
   )
 
-  ipcMain.handle('extensions:open-dir', async () => {
+  registerIpc('extensions:open-dir', async () => {
     ensureExtensionsDir(extensionsDir)
     await shell.openPath(extensionsDir)
     return true
   })
 
-  ipcMain.handle('extensions:build-chat-outline', async (_e, input: BuildChatOutlineInput) => {
+  registerIpc('extensions:build-chat-outline', async (_e, input: BuildChatOutlineInput) => {
     return buildChatOutlineForThread({
       db,
       extensionsDir,
@@ -727,12 +754,12 @@ export function registerIpcHandlers(params: {
     })
   })
 
-  ipcMain.handle('python:check', async (_e, pythonPath?: string) => {
+  registerIpc('python:check', async (_e, pythonPath?: string) => {
     const target = pythonPath ?? db.getAppSettings().pythonPath
     return checkPythonEnvironment(target)
   })
 
-  ipcMain.handle('python:run', async (_e, code: string) => {
+  registerIpc('python:run', async (_e, code: string) => {
     const { pythonPath } = db.getAppSettings()
     return runLocalPythonCode({
       pythonPath,
@@ -743,46 +770,46 @@ export function registerIpcHandlers(params: {
 
   // ---- AI Breakdown & Follow-Up ----
 
-  ipcMain.handle('ai:start-breakdown', async (_e, input: StartBreakdownInput) => {
+  registerIpc('ai:start-breakdown', async (_e, input: StartBreakdownInput) => {
     return orchestrator.runBreakdown(input, (event) => {
       getWindow()?.webContents.send('ai:stream', event)
     })
   })
 
-  ipcMain.handle('ai:send-followup', async (_e, input: SendFollowUpInput) => {
+  registerIpc('ai:send-followup', async (_e, input: SendFollowUpInput) => {
     return orchestrator.runFollowUp(input, (event) => {
       getWindow()?.webContents.send('ai:stream', event)
     })
   })
 
-  ipcMain.handle('ai:abort', (_e, requestId: string) => {
+  registerIpc('ai:abort', (_e, requestId: string) => {
     orchestrator.abortRequest(requestId)
     return true
   })
 
   // ---- Model Profiles ----
 
-  ipcMain.handle('models:list', () => db.listModelProfiles())
+  registerIpc('models:list', () => db.listModelProfiles())
 
-  ipcMain.handle('models:save', (_e, input: SaveModelProfileInput) => db.saveModelProfile(input))
+  registerIpc('models:save', (_e, input: SaveModelProfileInput) => db.saveModelProfile(input))
 
-  ipcMain.handle('models:delete', (_e, id: string) => {
+  registerIpc('models:delete', (_e, id: string) => {
     db.deleteModelProfile(id)
     return true
   })
 
-  ipcMain.handle('models:reorder', (_e, orderedIds: string[]) => {
+  registerIpc('models:reorder', (_e, orderedIds: string[]) => {
     return db.reorderModelProfiles(orderedIds)
   })
 
-  ipcMain.handle(
+  registerIpc(
     'models:test',
     async (_e, profile: { baseUrl: string; apiKey: string; modelId: string }) => {
       return testModelProfileConnection(profile)
     }
   )
 
-  ipcMain.handle(
+  registerIpc(
     'models:fetch-remote',
     async (_e, profile: { baseUrl: string; apiKey: string }) => {
       return fetchAvailableModelIds(profile)
@@ -791,22 +818,22 @@ export function registerIpcHandlers(params: {
 
   // ---- BabelDOC Translate Plugin ----
 
-  ipcMain.handle('babeldoc:get-config', () => db.getBabelDocConfig())
+  registerIpc('babeldoc:get-config', () => db.getBabelDocConfig())
 
-  ipcMain.handle('babeldoc:save-config', (_e, patch: Partial<BabelDocPluginConfig>) => {
+  registerIpc('babeldoc:save-config', (_e, patch: Partial<BabelDocPluginConfig>) => {
     return db.saveBabelDocConfig(patch)
   })
 
-  ipcMain.handle('babeldoc:read-local-defaults', () => {
+  registerIpc('babeldoc:read-local-defaults', () => {
     return readLocalBabelDocDefaults()
   })
 
-  ipcMain.handle('babeldoc:check-runtime', async (_e, customPath?: string) => {
+  registerIpc('babeldoc:check-runtime', async (_e, customPath?: string) => {
     const target = customPath ?? db.getBabelDocConfig().executablePath
     return checkBabelDocRuntime(target)
   })
 
-  ipcMain.handle(
+  registerIpc(
     'babeldoc:pick-and-translate-local',
     async (_e, projectId?: string | null, folderId?: string | null) => {
       const win = getWindow()
@@ -829,7 +856,7 @@ export function registerIpcHandlers(params: {
     }
   )
 
-  ipcMain.handle(
+  registerIpc(
     'babeldoc:translate-discovered',
     async (
       _e,
@@ -841,30 +868,30 @@ export function registerIpcHandlers(params: {
     }
   )
 
-  ipcMain.handle('babeldoc:cancel', () => {
+  registerIpc('babeldoc:cancel', () => {
     babeldocQueue.cancelAll()
     return true
   })
 
   // ---- Discovery Translate Plugin ----
 
-  ipcMain.handle('discovery-translate:get-config', () => db.getDiscoveryTranslateConfig())
+  registerIpc('discovery-translate:get-config', () => db.getDiscoveryTranslateConfig())
 
-  ipcMain.handle(
+  registerIpc(
     'discovery-translate:save-config',
     (_e, patch: Partial<DiscoveryTranslateConfig>) => {
       return db.saveDiscoveryTranslateConfig(patch)
     }
   )
 
-  ipcMain.handle(
+  registerIpc(
     'discovery-translate:get-cached',
     (_e, keys: string[]) => {
       return getCachedDiscoveryTranslationsForUi(db, Array.isArray(keys) ? keys : [])
     }
   )
 
-  ipcMain.handle(
+  registerIpc(
     'discovery-translate:translate-batch',
     async (_e, items: DiscoveryTranslateInputItem[]) => {
       return translateDiscoveryPapers(db, items)
@@ -873,7 +900,7 @@ export function registerIpcHandlers(params: {
 
   // ---- Safe Storage & Cache Cleanup ----
 
-  ipcMain.handle('storage:scan', () => {
+  registerIpc('storage:scan', () => {
     return scanStorageCleanup({
       db,
       dataRoot,
@@ -882,7 +909,7 @@ export function registerIpcHandlers(params: {
     })
   })
 
-  ipcMain.handle('storage:cleanup', async (_e, input: StorageCleanupExecuteInput) => {
+  registerIpc('storage:cleanup', async (_e, input: StorageCleanupExecuteInput) => {
     return executeStorageCleanup({
       db,
       dataRoot,
