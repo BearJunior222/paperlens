@@ -380,28 +380,30 @@ export class BabelDocTranslationQueue {
   ): BabelDocEnqueueResult {
     this.assertPluginReady()
 
+    const location = this.db.normalizePaperLocation(projectId, folderId)
     const skippedDuplicates: BabelDocEnqueueResult['skippedDuplicates'] = []
     let queuedCount = 0
 
     for (const filePath of sortLocalFilesNaturally(filePaths)) {
       if (!filePath || !fs.existsSync(filePath)) continue
+      const title = path.basename(filePath, path.extname(filePath))
       const bytes = fs.readFileSync(filePath)
       const sourceHash = computePdfHash(bytes)
       const existing =
-        this.db.findPaperByContentHash(sourceHash) ??
-        this.db.findPaperByTranslatedSourceHash(sourceHash)
+        this.db.findPaperByContentHash(sourceHash, location) ??
+        this.db.findPaperByTranslatedSourceHash(sourceHash, location) ??
+        this.db.findPaperByTitle(title, location)
       if (existing) {
         skippedDuplicates.push({ title: existing.title, existingPaperId: existing.id })
         continue
       }
 
-      const title = path.basename(filePath, path.extname(filePath))
       this.queue.push({
         jobId: uuidv4(),
         kind: 'local',
         title,
-        projectId,
-        folderId,
+        projectId: location.projectId,
+        folderId: location.folderId,
         localFilePath: filePath,
         englishSourceHash: sourceHash
       })
@@ -426,15 +428,18 @@ export class BabelDocTranslationQueue {
       throw new Error('该文献暂无可直接下载的开放 PDF，无法自动翻译入库')
     }
 
-    // Pre-check duplicates by arXiv ID or DOI before burning any translation tokens
+    // Pre-check duplicates within target folder by arXiv ID, DOI, or title before burning any translation tokens
+    const location = this.db.normalizePaperLocation(projectId, folderId)
     const existingByArxiv = item.arxivId
-      ? this.db.findPaperBySource('arxiv', normalizeSourceId('arxiv', item.arxivId))
+      ? this.db.findPaperBySource('arxiv', normalizeSourceId('arxiv', item.arxivId), location)
       : null
     const existingByDoi =
       !existingByArxiv && item.doi
-        ? this.db.findPaperBySource('doi', normalizeSourceId('doi', item.doi))
+        ? this.db.findPaperBySource('doi', normalizeSourceId('doi', item.doi), location)
         : null
-    const existing = existingByArxiv ?? existingByDoi
+    const existingByTitle =
+      !existingByArxiv && !existingByDoi ? this.db.findPaperByTitle(item.title, location) : null
+    const existing = existingByArxiv ?? existingByDoi ?? existingByTitle
     if (existing) {
       return {
         queuedCount: 0,
@@ -446,8 +451,8 @@ export class BabelDocTranslationQueue {
       jobId: uuidv4(),
       kind: 'discovery',
       title: item.title,
-      projectId,
-      folderId,
+      projectId: location.projectId,
+      folderId: location.folderId,
       discoveryItem: item
     })
     this.batchTotal += 1
@@ -540,11 +545,12 @@ export class BabelDocTranslationQueue {
           return
         }
         englishSourceHash = await computeFileSha256Async(downloadedEnglishPath)
+        const location = this.db.normalizePaperLocation(job.projectId, job.folderId)
         const dupAfterDownload =
-          this.db.findPaperByContentHash(englishSourceHash) ??
-          this.db.findPaperByTranslatedSourceHash(englishSourceHash)
+          this.db.findPaperByContentHash(englishSourceHash, location) ??
+          this.db.findPaperByTranslatedSourceHash(englishSourceHash, location)
         if (dupAfterDownload) {
-          emit('done', `文献「${dupAfterDownload.title}」已在库中，已跳过`, 100, dupAfterDownload.id)
+          emit('done', `文献「${dupAfterDownload.title}」已在当前文件夹中，已跳过`, 100, dupAfterDownload.id)
           return
         }
         inputPdfPath = downloadedEnglishPath

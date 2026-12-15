@@ -471,4 +471,99 @@ describe('Built-in academic discovery (OpenAlex + arXiv)', () => {
 
     db.close()
   })
+
+  it('strips arXiv Lucene stopwords (e.g. Attention Is All You Need), boosts exact title to #1, and falls back conditionally to Crossref on OpenAlex 429', async () => {
+    const stopwordUrl = buildArxivSearchUrl('Attention Is All You Need', 'relevance', 15)
+    expect(stopwordUrl).toContain('search_query=all:Attention+AND+all:Need')
+    expect(stopwordUrl).not.toContain('all:Is')
+    expect(stopwordUrl).not.toContain('all:All')
+    expect(stopwordUrl).not.toContain('all:You')
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'paperlens-disc-429-'))
+    tempDirs.push(dir)
+    const db = new PaperLensDatabase(path.join(dir, 'test.db'))
+    await db.init()
+
+    // Save optional OpenAlex API Key and confirm Bearer header is transmitted
+    db.saveAppSettings({ openAlexApiKey: 'oa-free-key-123' })
+    expect(db.getAppSettings().openAlexApiKey).toBe('oa-free-key-123')
+
+    let seenOpenAlexAuth = ''
+    let seenCrossref = false
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      if (url.includes('api.openalex.org')) {
+        const headers = (init?.headers ?? {}) as Record<string, string>
+        seenOpenAlexAuth = headers.Authorization ?? ''
+        return new Response(JSON.stringify({ error: 'Rate limit exceeded', reason: 'daily_budget' }), {
+          status: 429
+        })
+      }
+      if (url.includes('export.arxiv.org') && url.includes('ti:%22Attention')) {
+        return new Response(
+          `<feed>
+            <entry>
+              <id>http://arxiv.org/abs/1706.03762v7</id>
+              <published>2017-06-12T00:00:00Z</published>
+              <title>Attention Is All You Need</title>
+              <summary>The dominant sequence transduction models...</summary>
+              <author><name>Ashish Vaswani</name></author>
+            </entry>
+          </feed>`,
+          { status: 200 }
+        )
+      }
+      if (url.includes('export.arxiv.org')) {
+        return new Response(
+          `<feed>
+            <entry>
+              <id>http://arxiv.org/abs/2105.01601v1</id>
+              <published>2021-05-04T00:00:00Z</published>
+              <title>Do You Even Need Attention?</title>
+              <summary>Feed-forward layers on ImageNet.</summary>
+              <author><name>Someone Else</name></author>
+            </entry>
+          </feed>`,
+          { status: 200 }
+        )
+      }
+      if (url.includes('api.crossref.org')) {
+        seenCrossref = true
+        return new Response(
+          JSON.stringify({
+            message: {
+              items: [
+                {
+                  DOI: '10.1000/crossref-fallback',
+                  title: ['Transformer Survey'],
+                  author: [{ given: 'Jane', family: 'Doe' }],
+                  published: { 'date-parts': [[2024]] },
+                  'container-title': ['ACM Computing Surveys'],
+                  'is-referenced-by-count': 320
+                }
+              ]
+            }
+          }),
+          { status: 200 }
+        )
+      }
+      return new Response('{}', { status: 404 })
+    })
+
+    const res = await searchAcademicPapers(db, {
+      query: 'Attention Is All You Need',
+      sort: 'relevance',
+      onlyOpenPdf: false
+    })
+
+    expect(seenOpenAlexAuth).toBe('Bearer oa-free-key-123')
+    // arXiv returned only 2 items (< 5), so conditional Crossref fallback kicked in
+    expect(seenCrossref).toBe(true)
+    // Exact title phrase hit is boosted to #1!
+    expect(res.items[0].title).toBe('Attention Is All You Need')
+    expect(res.items.some((i) => i.sources.includes('crossref'))).toBe(true)
+    expect(res.warnings[0]).toContain('OpenAlex')
+
+    db.close()
+  })
 })

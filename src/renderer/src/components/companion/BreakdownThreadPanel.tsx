@@ -40,17 +40,6 @@ import { formatShortcutDisplay, isImeComposing, matchesShortcut } from '@shared/
 import { useAppStore } from '../../store/useAppStore'
 import { InlineMarkdown, StructuredMarkdown } from './StructuredMarkdown'
 
-const QUICK_FOLLOWUPS = [
-  { label: '举个具体数值例子', prompt: '请用极简的小维度（例如 B=1, T=3, d=4）举一个具体数值前向计算例子，一步步算给我看。' },
-  { label: '展开中间推导', prompt: '请把这里省略的数学推导中间步骤完整展开，每一步注明依据。' },
-  {
-    label: 'PyTorch 复现例程',
-    prompt:
-      '请给出单个可直接独立运行的纯 PyTorch 复现例程（顶部注释标出预计运行时间与 PyCharm 长时间训练调参点；优先以清晰 Demo 写透核心模块、mask/多头/数值稳定分支与关键对照实验，无法简化时采用 Config + nn.Module + 损失/优化器小步闭环；仅在核心公式、张量维度变化与数值稳定处写精炼中文注释；只用纯 torch 与标准库保证零报错；控制台清爽打印直觉数值对比表与一句话结论，不写冗余 assert；仅适合画图时按需用 try/except ImportError 附 matplotlib 图表）。'
-  },
-  { label: '去掉它会怎样', prompt: '如果消融/去掉这一项设计，或者换成最朴素的替代方案，模型行为和性能会怎样变化？' }
-]
-
 const DEPTH_DRAFT_PROMPTS: Record<BreakdownDepth, string> = {
   intuitive: '请从【直觉入门】视角，用最简洁的通俗类比与具体小例子讲清这里的核心思想与动机：',
   technical: '请从【技术精讲】视角，按第一性原理拆解这里的符号维度、关键推导跳步与设计动机：',
@@ -89,6 +78,7 @@ export const BreakdownThreadPanel: React.FC<BreakdownThreadPanelProps> = ({
     focusFollowUpNonce,
     messagesByThread,
     streamsByThread,
+    pythonVerifyByMessage,
     queuedFollowUpsByThread,
     queuePausedByThread,
     createFullPaperChat,
@@ -291,9 +281,14 @@ export const BreakdownThreadPanel: React.FC<BreakdownThreadPanelProps> = ({
     (code: string, result: PythonRunResult) => {
       const currentThreadId = threadIdRef.current
       if (!currentThreadId) return
+      const fullCode = code.length > 16000 ? `${code.slice(0, 16000)}\n# ... [超长部分已截断]` : code
+      const fullStderr =
+        result.stderr.length > 2400
+          ? `[报错前段已省略，保留关键尾部]\n${result.stderr.slice(-2400)}`
+          : result.stderr
       const prompt = result.ok
         ? `我在本地 PyTorch 环境运行了上面这段验算代码，输出如下：\n\`\`\`text\n${result.stdout || '(无输出)'}\n\`\`\`\n请结合实际张量形状和输出数值，帮我进一步解读关键维度或核对是否与论文公式完全一致。`
-        : `我在本地 PyTorch 环境运行下面这段代码时报错了：\n\`\`\`python\n${code.slice(0, 1400)}\n\`\`\`\n报错信息：\n\`\`\`text\n${result.stderr.slice(0, 1200)}\n\`\`\`\n请指出问题原因，并给出修正后可直接运行的完整 PyTorch 代码。`
+        : `我在本地 PyTorch 环境运行下面这段代码时报错了：\n\`\`\`python\n${fullCode}\n\`\`\`\n报错信息：\n\`\`\`text\n${fullStderr}\n\`\`\`\n请指出问题原因，并给出修正后可直接编译且 0 报错运行的完整 PyTorch 代码。`
       void sendFollowUp(currentThreadId, prompt)
     },
     [sendFollowUp]
@@ -819,7 +814,7 @@ export const BreakdownThreadPanel: React.FC<BreakdownThreadPanelProps> = ({
             if (kindMenuOpen) setKindMenuOpen(false)
             updateScrollIndicator()
           }}
-          className="h-full space-y-5 overflow-y-auto px-5 pb-44 pt-5"
+          className="h-full space-y-5 overflow-y-auto px-5 pb-32 pt-5"
         >
         {messages.length === 0 && !streamState && (
           isFullPaperChat ? (
@@ -951,6 +946,9 @@ export const BreakdownThreadPanel: React.FC<BreakdownThreadPanelProps> = ({
                   content={msg.content}
                   structured={(!isFullPaperChat && isFirstAssistant) || msg.content.includes('## 1.')}
                   showFollowUps={visibleFollowUpIds.has(msg.id)}
+                  messageId={msg.id}
+                  threadId={thread.id}
+                  pythonVerifyStatus={pythonVerifyByMessage[msg.id] ?? null}
                   onClickFollowUp={(q) => void handleSubmitQuestion(q)}
                   onQuoteExcerpt={handleQuoteFromAi}
                   onSendPythonResult={handleSendPythonResult}
@@ -1129,22 +1127,6 @@ export const BreakdownThreadPanel: React.FC<BreakdownThreadPanelProps> = ({
                     ))}
                   </select>
                 )}
-              </div>
-            )}
-
-            {/* Quick technical follow-up shortcuts (hidden in full-paper pure chat) */}
-            {!isFullPaperChat && (
-              <div className="flex flex-wrap gap-1.5">
-                {QUICK_FOLLOWUPS.map((item) => (
-                  <button
-                    type="button"
-                    key={item.label}
-                    onClick={() => void handleSubmitQuestion(item.prompt)}
-                    className="apple-glass-pill h-7 rounded-full px-3 text-[11px] font-medium text-apple-label-secondary transition hover:text-apple-primary"
-                  >
-                    {item.label}
-                  </button>
-                ))}
               </div>
             )}
 

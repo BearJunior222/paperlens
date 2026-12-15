@@ -276,6 +276,94 @@ export async function checkPythonEnvironment(pythonPath: string): Promise<Python
   }
 }
 
+export function extractRelevantTraceback(stderr: string, maxChars = 2400): string {
+  const trimmed = stderr.trim()
+  if (trimmed.length <= maxChars) return trimmed
+
+  const lines = trimmed.split(/\r?\n/)
+  // Always keep the tail (actual exception type & message) and any verify.py frames
+  const verifyFrameLines: string[] = []
+  for (let i = 0; i < lines.length; i++) {
+    if (/verify\.py["'],\s*line\s+\d+/i.test(lines[i])) {
+      verifyFrameLines.push(lines[i])
+      if (i + 1 < lines.length) verifyFrameLines.push(lines[i + 1])
+    }
+  }
+  const headPrefix = '[关键定位帧]\n'
+  const tailPrefix = '\n\n[完整报错尾部]\n'
+  if (verifyFrameLines.length > 0) {
+    const rawHead = verifyFrameLines.join('\n')
+    const maxHeadBudget = Math.max(120, Math.floor(maxChars * 0.4))
+    const headText = rawHead.length > maxHeadBudget ? rawHead.slice(-maxHeadBudget) : rawHead
+    const tailBudget = Math.max(200, maxChars - headPrefix.length - headText.length - tailPrefix.length)
+    const tailText = trimmed.slice(-tailBudget)
+    return `${headPrefix}${headText}${tailPrefix}${tailText}`.slice(0, maxChars)
+  }
+  const fallbackPrefix = '[报错前段已省略，保留关键尾部]\n'
+  const tailBudget = Math.max(200, maxChars - fallbackPrefix.length)
+  return `${fallbackPrefix}${trimmed.slice(-tailBudget)}`.slice(0, maxChars)
+}
+
+export function extractFailingLineSnippet(code: string, stderr: string, radius = 8): string {
+  const matches = Array.from(stderr.matchAll(/verify\.py["'],\s*line\s+(\d+)/gi))
+  if (matches.length === 0) return ''
+  const lineNum = Number(matches[matches.length - 1][1])
+  if (!Number.isFinite(lineNum) || lineNum < 1) return ''
+  const lines = code.split(/\r?\n/)
+  const start = Math.max(1, lineNum - radius)
+  const end = Math.min(lines.length, lineNum + radius)
+  const snippet: string[] = []
+  for (let ln = start; ln <= end; ln++) {
+    const marker = ln === lineNum ? '>>>' : '   '
+    snippet.push(`${marker} ${String(ln).padStart(4, ' ')} | ${lines[ln - 1]}`)
+  }
+  return snippet.join('\n')
+}
+
+export async function compileCheckPythonCode(params: {
+  pythonPath: string
+  code: string
+  sandboxRoot: string
+  timeoutMs?: number
+}): Promise<PythonRunResult> {
+  const { pythonPath, code, sandboxRoot, timeoutMs = 12000 } = params
+  const trimmedPath = pythonPath.trim()
+  if (!trimmedPath) {
+    return {
+      ok: false,
+      stdout: '',
+      stderr: '尚未配置 Python 路径，请在「设置 → 通用 → 环境配置」中配置。',
+      exitCode: -1,
+      durationMs: 0
+    }
+  }
+  if (path.isAbsolute(trimmedPath) && !fs.existsSync(trimmedPath)) {
+    return {
+      ok: false,
+      stdout: '',
+      stderr: `找不到 Python 可执行文件：${trimmedPath}`,
+      exitCode: -1,
+      durationMs: 0
+    }
+  }
+
+  fs.mkdirSync(sandboxRoot, { recursive: true })
+  const runDir = path.join(sandboxRoot, `compile_${uuidv4().slice(0, 8)}`)
+  fs.mkdirSync(runDir, { recursive: true })
+  const scriptPath = path.join(runDir, 'verify.py')
+  fs.writeFileSync(scriptPath, code, 'utf8')
+
+  try {
+    return await executeProcess(trimmedPath, ['-m', 'py_compile', scriptPath], runDir, timeoutMs)
+  } finally {
+    try {
+      fs.rmSync(runDir, { recursive: true, force: true })
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+}
+
 export async function runLocalPythonCode(params: {
   pythonPath: string
   code: string

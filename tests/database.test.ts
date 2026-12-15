@@ -413,12 +413,14 @@ describe('PaperLensDatabase', () => {
     const p3 = db.createPaper({ title: 'Flow Matching', sourceType: 'local', filePath: '3.pdf' })
 
     const movedToFolder = db.movePapersLocation([p1.id, p2.id], proj.id, folder.id)
-    expect(movedToFolder).toHaveLength(2)
-    expect(movedToFolder.every((p) => p.projectId === proj.id && p.folderId === folder.id)).toBe(true)
+    expect(movedToFolder.moved).toHaveLength(2)
+    expect(movedToFolder.skippedDuplicates).toHaveLength(0)
+    expect(movedToFolder.moved.every((p) => p.projectId === proj.id && p.folderId === folder.id)).toBe(true)
     expect(db.getPaper(p3.id)?.projectId).toBeNull()
 
     const movedToUnassigned = db.movePapersLocation([p1.id, p2.id], null, folder.id)
-    expect(movedToUnassigned.every((p) => p.projectId === null && p.folderId === null)).toBe(true)
+    expect(movedToUnassigned.moved).toHaveLength(2)
+    expect(movedToUnassigned.moved.every((p) => p.projectId === null && p.folderId === null)).toBe(true)
 
     db.close()
     const reopened = new PaperLensDatabase(dbPath)

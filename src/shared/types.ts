@@ -83,8 +83,18 @@ export interface DiscoveryPaperItem {
   doi: string | null
   pdfUrl: string | null
   landingUrl: string | null
-  sources: Array<'arxiv' | 'openalex'>
+  sources: Array<'arxiv' | 'openalex' | 'crossref' | 'scholar-inbox'>
   existingPaperId?: string | null
+  matchedLibraryPaperIds?: string[]
+  // Optional Scholar Inbox & recent-reading alignment metadata
+  scholarInboxId?: string | null
+  relevanceScore?: number | null
+  hypeScore?: number | null
+  bookmarked?: boolean
+  recentMatchScore?: number | null
+  recentMatchKeywords?: string[]
+  recentMatchAnchorTitle?: string | null
+  alignedVia?: 'digest' | 'trending' | 'semantic' | 'collection-similar' | 'search' | 'collection'
 }
 
 export interface DiscoverySearchInput {
@@ -284,6 +294,144 @@ export interface DiscoveryTranslationEntry {
   abstractZh: string
 }
 
+export type ScholarInboxTabId = 'digest' | 'aligned' | 'trending' | 'collections' | 'search'
+export type ScholarInboxSortMode = 'aligned' | 'cloud'
+export type ScholarInboxFreshnessMode = 'freshness-boost' | 'semantic-equal'
+export type ScholarInboxTimeWindow = '6m' | '1y' | 'all'
+export type ScholarInboxSearchMode = 'keyword' | 'semantic'
+export type ScholarInboxDismissMode = 'hide-only' | 'hide-and-downrank'
+
+export interface ScholarInboxPluginConfig {
+  autoBookmarkOnImport: boolean
+  alignedRankingMode: ScholarInboxFreshnessMode
+}
+
+export interface ScholarInboxStatus {
+  connected: boolean
+  accountLabel: string | null
+  updatedAt: number | null
+  lastError?: string | null
+}
+
+export interface ScholarInboxLoginResult {
+  ok: boolean
+  canceled?: boolean
+  status: ScholarInboxStatus
+  message?: string
+}
+
+export interface ScholarInboxCollection {
+  id: string
+  name: string
+  paperCount?: number | null
+  isBookmarks?: boolean
+}
+
+export interface ScholarInboxSeedInfo {
+  paperId: string
+  title: string
+  weight: number
+  excluded: boolean
+  threadCount: number
+  progressRatio: number
+  hasDigest: boolean
+}
+
+export interface ScholarInboxAnchorSummary {
+  scopeKey: string
+  scopeLabel: string
+  seeds: ScholarInboxSeedInfo[]
+  topKeywords: string[]
+  usedLlmQuery?: boolean
+}
+
+export interface ScholarInboxPaperListResult {
+  items: DiscoveryPaperItem[]
+  date?: string | null
+  total?: number | null
+  warnings: string[]
+  anchorSummary?: ScholarInboxAnchorSummary | null
+  sessionExpired?: boolean
+}
+
+export interface ScholarInboxDigestInput {
+  date?: string | null
+  sortMode?: ScholarInboxSortMode
+  projectId?: string | null
+  folderId?: string | null
+  excludedSeedIds?: string[]
+}
+
+export interface ScholarInboxAlignedInput {
+  projectId?: string | null
+  folderId?: string | null
+  timeWindow?: ScholarInboxTimeWindow
+  excludedSeedIds?: string[]
+  limit?: number
+}
+
+export interface ScholarInboxTrendingInput {
+  category?: string
+  days?: number
+  sortMode?: ScholarInboxSortMode
+  projectId?: string | null
+  folderId?: string | null
+  excludedSeedIds?: string[]
+}
+
+export interface ScholarInboxSearchInput {
+  query: string
+  mode: ScholarInboxSearchMode
+  limit?: number
+  offset?: number
+  projectId?: string | null
+  folderId?: string | null
+  excludedSeedIds?: string[]
+}
+
+export interface ScholarInboxSyncRecentInput {
+  projectId?: string | null
+  folderId?: string | null
+  timeWindow?: ScholarInboxTimeWindow
+  excludedSeedIds?: string[]
+}
+
+export interface ScholarInboxSyncRecentResult {
+  collectionId: string
+  collectionName: string
+  matchedCount: number
+  addedCount: number
+  totalSeeds: number
+  items: DiscoveryPaperItem[]
+  warnings: string[]
+  anchorSummary?: ScholarInboxAnchorSummary | null
+}
+
+export interface ScholarInboxDismissInput {
+  item: DiscoveryPaperItem
+  mode: ScholarInboxDismissMode
+  projectId?: string | null
+  folderId?: string | null
+  excludedSeedIds?: string[]
+}
+
+export interface ScholarInboxDismissedPaper {
+  key: string
+  title: string
+  scholarInboxId?: string | null
+  mode: ScholarInboxDismissMode
+  scopeKey: string
+  scopeLabel: string
+  terms: string[]
+  dismissedAt: number
+}
+
+export interface ScholarInboxFeedbackSummary {
+  dismissedPapers: ScholarInboxDismissedPaper[]
+  activeNegativeScopeCount: number
+  activeNegativeTermCount: number
+}
+
 export interface ChatOutlineEntry {
   messageId: string
   index: number
@@ -315,12 +463,14 @@ export function normalizeFollowUpRetentionCount(value: unknown): number {
 export interface AppSettings {
   readerPersona: string
   pythonPath: string
+  autoVerifyPythonCode: boolean
   shortcuts: ShortcutMap
   defaultSettingsTab: SettingsTabId
   enabledExtensions: Record<string, boolean>
   visionHandoffToText: boolean
   followUpSuggestionsEnabled: boolean
   followUpRetentionCount: number
+  openAlexApiKey?: string
 }
 
 export interface PythonEnvStatus {
@@ -339,6 +489,36 @@ export interface PythonRunResult {
   durationMs: number
   timedOut?: boolean
   images?: string[]
+}
+
+export interface PythonVerifyAndHealInput {
+  code: string
+  messageId?: string | null
+  threadId?: string | null
+  maxRepairRounds?: number
+}
+
+export interface PythonVerifyAndHealResult {
+  ok: boolean
+  code: string
+  repaired: boolean
+  attempts: number
+  repairRounds: number
+  runResult: PythonRunResult
+  messageContent?: string
+}
+
+export interface PythonVerifyProgressEvent {
+  messageId?: string
+  threadId?: string
+  codeHash: string
+  phase: 'compiling' | 'running' | 'repairing' | 'verified' | 'failed'
+  round: number
+  maxRounds: number
+  detail?: string
+  repaired?: boolean
+  code?: string
+  runResult?: PythonRunResult
 }
 
 export interface ExportMarkdownInput {
@@ -509,11 +689,12 @@ export interface StreamEvent {
   requestId: string
   threadId: string
   messageId?: string
-  type: 'start' | 'delta' | 'done' | 'error' | 'message_updated'
+  type: 'start' | 'delta' | 'done' | 'error' | 'message_updated' | 'python_verify'
   delta?: string
   content?: string
   error?: string
   modelUsed?: string
+  pythonVerify?: PythonVerifyProgressEvent
 }
 
 export interface ImportIdentifierResult {
@@ -529,6 +710,21 @@ export interface ImportIdentifierResult {
     sourceId: string
   }
   message?: string
+}
+
+export interface PaperLocationScope {
+  projectId: string | null
+  folderId: string | null
+}
+
+export interface BatchMovePapersResult {
+  moved: PaperRecord[]
+  skippedSameLocation: number
+  skippedDuplicates: Array<{
+    id: string
+    title: string
+    reason: 'hash' | 'source' | 'title'
+  }>
 }
 
 export interface LocalImportBatchResult {

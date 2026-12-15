@@ -25,9 +25,17 @@ import type {
   OutlineNode,
   PaperPageBlock,
   PaperSourceType,
+  PythonVerifyAndHealInput,
   SaveModelProfileInput,
   SaveProjectFolderInput,
   SaveProjectInput,
+  ScholarInboxAlignedInput,
+  ScholarInboxDigestInput,
+  ScholarInboxDismissInput,
+  ScholarInboxPluginConfig,
+  ScholarInboxSearchInput,
+  ScholarInboxSyncRecentInput,
+  ScholarInboxTrendingInput,
   SectionSummary,
   SendFollowUpInput,
   StartBreakdownInput,
@@ -52,6 +60,10 @@ import {
   hasActivePythonProcesses,
   runLocalPythonCode
 } from '../services/python-runner'
+import {
+  replacePythonCodeBlockInMarkdown,
+  verifyAndHealPythonCode
+} from '../services/python-self-healer'
 import { exportPaperToObsidianMarkdown } from '../services/markdown-exporter'
 import {
   copyLocalPaperPdfToPath,
@@ -75,6 +87,26 @@ import {
 } from '../services/discovery-translator'
 import { executeStorageCleanup, scanStorageCleanup } from '../services/storage-cleaner'
 import { trashFileSafely, trashFilesSafely } from '../services/safe-trash'
+import { ScholarInboxClient, ScholarInboxError } from '../services/scholar-inbox-client'
+import {
+  annotateDiscoveryLibraryMatches,
+  applyCachedSeedMetadata,
+  buildAnchorSummary,
+  buildPositiveProfileFromSeeds,
+  clearScholarInboxFeedback,
+  deduplicateScholarInboxItems,
+  fetchAlignedRecommendations,
+  hydrateSeedsWithScholarInbox,
+  recordPaperDismissal,
+  rerankByRecentReading,
+  resolveScopeKey,
+  restoreDismissedPaper,
+  selectRecentReadingSeeds,
+  summarizeFeedbackState,
+  syncRecentSeedsToCloudCollection,
+  type HydratedSeedMetadata
+} from '../services/scholar-inbox-aligner'
+import { openScholarInboxLoginWindow } from '../services/scholar-inbox-auth-window'
 
 export function registerIpcHandlers(params: {
   getWindow: () => BrowserWindow | null
@@ -394,8 +426,37 @@ export function registerIpcHandlers(params: {
     return generatePaperDigest(db, paperId)
   })
 
+  const buildHydratedSeedMetadataMap = (): Map<string, HydratedSeedMetadata> => {
+    const raw = db.listScholarInboxSeedMetadataMap()
+    const map = new Map<string, HydratedSeedMetadata>()
+    for (const [paperId, meta] of Object.entries(raw)) {
+      if (meta && typeof meta.officialTitle === 'string') {
+        map.set(paperId, {
+          scholarInboxId: meta.scholarInboxId ?? null,
+          officialTitle: meta.officialTitle,
+          officialAbstract: meta.officialAbstract ?? '',
+          authors: Array.isArray(meta.authors) ? meta.authors : [],
+          arxivId: meta.arxivId ?? null
+        })
+      }
+    }
+    return map
+  }
+
   registerIpc('papers:discover-search', async (_e, input: DiscoverySearchInput) => {
-    return searchAcademicPapers(db, input)
+    const res = await searchAcademicPapers(db, input)
+    const allPapers = db.listPapers()
+    const headPagesMap = db.getPaperHeadPagesTextMap(1)
+    const hydratedByPaperId = buildHydratedSeedMetadataMap()
+    return {
+      ...res,
+      items: annotateDiscoveryLibraryMatches(
+        res.items,
+        allPapers,
+        hydratedByPaperId,
+        headPagesMap
+      )
+    }
   })
 
   registerIpc(
@@ -780,6 +841,56 @@ export function registerIpcHandlers(params: {
     })
   })
 
+  registerIpc('python:verify-and-heal', async (_e, input: PythonVerifyAndHealInput) => {
+    const { pythonPath } = db.getAppSettings()
+    const repairProfile = db.getPreferredProfile(false) ?? db.getPreferredProfile(true)
+    const threadId = input.threadId ?? undefined
+    const messageId = input.messageId ?? undefined
+
+    return verifyAndHealPythonCode({
+      pythonPath,
+      code: input.code,
+      sandboxRoot: path.join(dataRoot, 'sandbox'),
+      mplConfigDir: path.join(dataRoot, 'mpl-cache'),
+      profile: repairProfile,
+      maxRepairRounds: input.maxRepairRounds ?? 3,
+      messageId,
+      threadId,
+      onProgress: (progress) => {
+        if (!threadId) return
+        getWindow()?.webContents.send('ai:stream', {
+          requestId: `py-verify-${progress.codeHash}`,
+          threadId,
+          messageId,
+          type: 'python_verify',
+          pythonVerify: progress
+        })
+      },
+      onPersistRepairedCode: (repairedCode) => {
+        if (!messageId) return null
+        const latestMsg = db.getMessage(messageId)
+        if (!latestMsg) return null
+        const nextContent = replacePythonCodeBlockInMarkdown(
+          latestMsg.content,
+          input.code,
+          repairedCode
+        )
+        if (!nextContent) return null
+        const updated = db.updateMessageContent(messageId, nextContent)
+        if (updated && threadId) {
+          getWindow()?.webContents.send('ai:stream', {
+            requestId: `py-heal-${messageId}`,
+            threadId,
+            messageId: updated.id,
+            type: 'message_updated',
+            content: updated.content
+          })
+        }
+        return updated?.content ?? null
+      }
+    })
+  })
+
   // ---- AI Breakdown & Follow-Up ----
 
   registerIpc('ai:start-breakdown', async (_e, input: StartBreakdownInput) => {
@@ -909,6 +1020,448 @@ export function registerIpcHandlers(params: {
       return translateDiscoveryPapers(db, items)
     }
   )
+
+  // ---- Scholar Inbox Plugin ----
+
+  const scholarInboxClient = new ScholarInboxClient(db)
+
+  const buildScholarInboxContext = (
+    projectId?: string | null,
+    folderId?: string | null,
+    excludedSeedIds?: string[]
+  ) => {
+    const allPapers = db.listPapers()
+    const projects = db.listProjects()
+    const projectName = projectId
+      ? (projects.find((p) => p.id === projectId)?.name ?? null)
+      : null
+    let folderName: string | null = null
+    if (projectId && folderId) {
+      const folders = db.listProjectFolders(projectId)
+      folderName = folders.find((f) => f.id === folderId)?.name ?? null
+    }
+    const candidateIds = allPapers.map((p) => p.id)
+    const threadSignals = db.listPaperThreadSignals(candidateIds)
+    const seedSelection = selectRecentReadingSeeds({
+      papers: allPapers,
+      threadSignals,
+      projectId: projectId ?? null,
+      folderId: folderId ?? null,
+      projectName,
+      folderName,
+      excludedSeedIds
+    })
+    const cachedSelection = {
+      ...seedSelection,
+      allSeeds: applyCachedSeedMetadata(seedSelection.allSeeds, db),
+      activeSeeds: applyCachedSeedMetadata(seedSelection.activeSeeds, db)
+    }
+    const profile = buildPositiveProfileFromSeeds(cachedSelection)
+    const feedback = db.getScholarInboxFeedbackState()
+    const scopeKey = resolveScopeKey(projectId)
+    const negativeRecords = feedback.negativeByScope[scopeKey] ?? []
+    const dismissedKeys = new Set(feedback.dismissedPapers.map((d) => d.key))
+    const dismissedScholarIds = new Set(
+      feedback.dismissedPapers
+        .map((d) => d.scholarInboxId)
+        .filter((id): id is string => Boolean(id))
+    )
+    const dismissedTitles = feedback.dismissedPapers
+      .map((d) => d.title)
+      .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+    // Inside a project or any of its subfolders, deduplicate against the whole project (all subfolders);
+    // at library root, deduplicate against the entire library.
+    const projectScopePapers = projectId
+      ? allPapers.filter((p) => p.projectId === projectId)
+      : allPapers
+    const headPagesMap = db.getPaperHeadPagesTextMap(1)
+    const hydratedByPaperId = buildHydratedSeedMetadataMap()
+    return {
+      allPapers,
+      seedSelection: cachedSelection,
+      profile,
+      projectName,
+      negativeRecords,
+      dismissedKeys,
+      dismissedScholarIds,
+      dismissedTitles,
+      currentLocationPapers: projectScopePapers,
+      headPagesMap,
+      hydratedByPaperId
+    }
+  }
+
+  const assertScholarInboxEnabled = (): void => {
+    const enabled = db.getAppSettings().enabledExtensions?.['scholar-inbox']
+    if (!enabled) {
+      throw new Error('请先在「全局设置 → 插件」中开启 Scholar Inbox 插件')
+    }
+  }
+
+  registerIpc('scholar-inbox:get-config', () => db.getScholarInboxConfig())
+
+  registerIpc(
+    'scholar-inbox:save-config',
+    (_e, patch: Partial<ScholarInboxPluginConfig>) => db.saveScholarInboxConfig(patch)
+  )
+
+  registerIpc('scholar-inbox:status', async (_e, verifyRemote?: boolean) => {
+    return scholarInboxClient.getStatus(Boolean(verifyRemote))
+  })
+
+  registerIpc('scholar-inbox:login-magic-link', async (_e, rawInput: string) => {
+    assertScholarInboxEnabled()
+    return scholarInboxClient.loginWithMagicLink(rawInput)
+  })
+
+  registerIpc('scholar-inbox:login-window', async () => {
+    assertScholarInboxEnabled()
+    return openScholarInboxLoginWindow({
+      parentWindow: getWindow(),
+      client: scholarInboxClient
+    })
+  })
+
+  registerIpc('scholar-inbox:logout', () => scholarInboxClient.logout())
+
+  registerIpc('scholar-inbox:digest', async (_e, input?: ScholarInboxDigestInput) => {
+    assertScholarInboxEnabled()
+    const ctx = buildScholarInboxContext(
+      input?.projectId,
+      input?.folderId,
+      input?.excludedSeedIds
+    )
+    try {
+      const res = await scholarInboxClient.getDigest(input?.date)
+      const ranked = rerankByRecentReading({
+        items: res.items,
+        profile: ctx.profile,
+        negativeRecords: ctx.negativeRecords,
+        dismissedKeys: ctx.dismissedKeys,
+        dismissedScholarIds: ctx.dismissedScholarIds,
+        dismissedTitles: ctx.dismissedTitles,
+        mode: input?.sortMode ?? 'aligned'
+      })
+      const annotated = annotateDiscoveryLibraryMatches(
+        ranked,
+        ctx.allPapers,
+        ctx.hydratedByPaperId,
+        ctx.headPagesMap
+      )
+      return {
+        items: annotated,
+        date: res.date,
+        total: annotated.length,
+        warnings: [],
+        anchorSummary: buildAnchorSummary(ctx.profile, false)
+      }
+    } catch (err) {
+      if (err instanceof ScholarInboxError && err.sessionExpired) {
+        return {
+          items: [],
+          date: input?.date ?? null,
+          total: 0,
+          warnings: [err.message],
+          sessionExpired: true
+        }
+      }
+      throw err
+    }
+  })
+
+  registerIpc('scholar-inbox:aligned', async (_e, input?: ScholarInboxAlignedInput) => {
+    assertScholarInboxEnabled()
+    const ctx = buildScholarInboxContext(
+      input?.projectId,
+      input?.folderId,
+      input?.excludedSeedIds
+    )
+    const config = db.getScholarInboxConfig()
+    const effectiveWindow =
+      input?.timeWindow ?? (config.alignedRankingMode === 'semantic-equal' ? 'all' : '1y')
+
+    if (ctx.profile.activeSeeds.length === 0) {
+      return {
+        items: [],
+        total: 0,
+        warnings: ['当前目录下暂无可对齐的精读文献，导入或阅读论文后将自动生成近读推荐'],
+        anchorSummary: buildAnchorSummary(ctx.profile, false)
+      }
+    }
+
+    const allProfiles = db.listModelProfiles()
+    const defaultTextProfile =
+      allProfiles.find((p) => p.isDefaultText) ?? allProfiles[0] ?? null
+
+    try {
+      // Hydrate noisy/renamed local PDFs (abstract=0) with cached official Scholar Inbox metadata
+      const hydratedActiveSeeds = await hydrateSeedsWithScholarInbox({
+        seeds: ctx.seedSelection.activeSeeds,
+        client: scholarInboxClient,
+        db,
+        headPagesMap: ctx.headPagesMap
+      })
+      const hydratedMap = new Map(hydratedActiveSeeds.map((s) => [s.paper.id, s]))
+      const hydratedAllSeeds = ctx.seedSelection.allSeeds.map(
+        (s) => hydratedMap.get(s.paper.id) ?? s
+      )
+      const enrichedProfile = buildPositiveProfileFromSeeds({
+        scopeKey: ctx.seedSelection.scopeKey,
+        scopeLabel: ctx.seedSelection.scopeLabel,
+        allSeeds: hydratedAllSeeds,
+        activeSeeds: hydratedActiveSeeds
+      })
+      const latestHydratedByPaperId = buildHydratedSeedMetadataMap()
+
+      const recall = await fetchAlignedRecommendations({
+        client: scholarInboxClient,
+        db,
+        profile: enrichedProfile,
+        negativeRecords: ctx.negativeRecords,
+        dismissedKeys: ctx.dismissedKeys,
+        dismissedScholarIds: ctx.dismissedScholarIds,
+        dismissedTitles: ctx.dismissedTitles,
+        currentLocationPapers: ctx.currentLocationPapers,
+        hydratedByPaperId: latestHydratedByPaperId,
+        headPagesMap: ctx.headPagesMap,
+        rankingMode: config.alignedRankingMode,
+        timeWindow: effectiveWindow,
+        defaultTextProfile,
+        limit: input?.limit ?? 30
+      })
+
+      const annotated = annotateDiscoveryLibraryMatches(
+        recall.items,
+        ctx.allPapers,
+        latestHydratedByPaperId,
+        ctx.headPagesMap
+      )
+
+      return {
+        items: annotated,
+        total: annotated.length,
+        warnings: [],
+        anchorSummary: buildAnchorSummary(enrichedProfile, recall.usedLlmQuery)
+      }
+    } catch (err) {
+      if (err instanceof ScholarInboxError && err.sessionExpired) {
+        return {
+          items: [],
+          total: 0,
+          warnings: [err.message],
+          sessionExpired: true,
+          anchorSummary: buildAnchorSummary(ctx.profile, false)
+        }
+      }
+      throw err
+    }
+  })
+
+  registerIpc('scholar-inbox:sync-recent', async (_e, input?: ScholarInboxSyncRecentInput) => {
+    assertScholarInboxEnabled()
+    const ctx = buildScholarInboxContext(
+      input?.projectId,
+      input?.folderId,
+      input?.excludedSeedIds
+    )
+    const config = db.getScholarInboxConfig()
+    const effectiveWindow =
+      input?.timeWindow ?? (config.alignedRankingMode === 'semantic-equal' ? 'all' : '1y')
+    if (ctx.profile.activeSeeds.length === 0) {
+      throw new Error('当前目录暂无可同步的近读文献')
+    }
+    const hydratedActiveSeeds = await hydrateSeedsWithScholarInbox({
+      seeds: ctx.seedSelection.activeSeeds,
+      client: scholarInboxClient,
+      db,
+      headPagesMap: ctx.headPagesMap
+    })
+    const hydratedMap = new Map(hydratedActiveSeeds.map((s) => [s.paper.id, s]))
+    const enrichedProfile = buildPositiveProfileFromSeeds({
+      scopeKey: ctx.seedSelection.scopeKey,
+      scopeLabel: ctx.seedSelection.scopeLabel,
+      allSeeds: ctx.seedSelection.allSeeds.map((s) => hydratedMap.get(s.paper.id) ?? s),
+      activeSeeds: hydratedActiveSeeds
+    })
+    const latestHydratedByPaperId = buildHydratedSeedMetadataMap()
+    const syncRes = await syncRecentSeedsToCloudCollection({
+      client: scholarInboxClient,
+      profile: enrichedProfile,
+      projectName: ctx.projectName,
+      negativeRecords: ctx.negativeRecords,
+      dismissedKeys: ctx.dismissedKeys,
+      dismissedScholarIds: ctx.dismissedScholarIds,
+      dismissedTitles: ctx.dismissedTitles,
+      currentLocationPapers: ctx.currentLocationPapers,
+      hydratedByPaperId: latestHydratedByPaperId,
+      headPagesMap: ctx.headPagesMap,
+      rankingMode: config.alignedRankingMode,
+      timeWindow: effectiveWindow
+    })
+    return {
+      ...syncRes,
+      items: annotateDiscoveryLibraryMatches(
+        syncRes.items,
+        ctx.allPapers,
+        latestHydratedByPaperId,
+        ctx.headPagesMap
+      )
+    }
+  })
+
+  registerIpc('scholar-inbox:trending', async (_e, input?: ScholarInboxTrendingInput) => {
+    assertScholarInboxEnabled()
+    const ctx = buildScholarInboxContext(
+      input?.projectId,
+      input?.folderId,
+      input?.excludedSeedIds
+    )
+    try {
+      const rawItems = await scholarInboxClient.getTrending({
+        category: input?.category ?? 'ALL',
+        days: input?.days ?? 7,
+        sort: 'hype',
+        asc: false
+      })
+      const ranked = rerankByRecentReading({
+        items: rawItems,
+        profile: ctx.profile,
+        negativeRecords: ctx.negativeRecords,
+        dismissedKeys: ctx.dismissedKeys,
+        dismissedScholarIds: ctx.dismissedScholarIds,
+        dismissedTitles: ctx.dismissedTitles,
+        mode: input?.sortMode ?? 'aligned'
+      })
+      const annotated = annotateDiscoveryLibraryMatches(
+        ranked,
+        ctx.allPapers,
+        ctx.hydratedByPaperId,
+        ctx.headPagesMap
+      )
+      return {
+        items: annotated,
+        total: annotated.length,
+        warnings: [],
+        anchorSummary: buildAnchorSummary(ctx.profile, false)
+      }
+    } catch (err) {
+      if (err instanceof ScholarInboxError && err.sessionExpired) {
+        return {
+          items: [],
+          total: 0,
+          warnings: [err.message],
+          sessionExpired: true
+        }
+      }
+      throw err
+    }
+  })
+
+  registerIpc('scholar-inbox:search', async (_e, input: ScholarInboxSearchInput) => {
+    assertScholarInboxEnabled()
+    const ctx = buildScholarInboxContext(
+      input?.projectId,
+      input?.folderId,
+      input?.excludedSeedIds
+    )
+    try {
+      const rawItems = await scholarInboxClient.search({
+        query: input.query,
+        mode: input.mode,
+        limit: input.limit ?? 20,
+        offset: input.offset ?? 0
+      })
+      const filtered = rerankByRecentReading({
+        items: rawItems,
+        profile: ctx.profile,
+        negativeRecords: ctx.negativeRecords,
+        dismissedKeys: ctx.dismissedKeys,
+        dismissedScholarIds: ctx.dismissedScholarIds,
+        dismissedTitles: ctx.dismissedTitles,
+        mode: 'cloud'
+      })
+      const annotated = annotateDiscoveryLibraryMatches(
+        filtered,
+        ctx.allPapers,
+        ctx.hydratedByPaperId,
+        ctx.headPagesMap
+      )
+      return {
+        items: annotated,
+        total: annotated.length,
+        warnings: []
+      }
+    } catch (err) {
+      if (err instanceof ScholarInboxError && err.sessionExpired) {
+        return {
+          items: [],
+          total: 0,
+          warnings: [err.message],
+          sessionExpired: true
+        }
+      }
+      throw err
+    }
+  })
+
+  registerIpc('scholar-inbox:collections', async () => {
+    assertScholarInboxEnabled()
+    return scholarInboxClient.listCollections()
+  })
+
+  registerIpc('scholar-inbox:collection-papers', async (_e, collectionId: string) => {
+    assertScholarInboxEnabled()
+    try {
+      const rawItems = await scholarInboxClient.getCollectionPapers(collectionId)
+      const deduped = deduplicateScholarInboxItems(rawItems)
+      const annotated = annotateDiscoveryLibraryMatches(
+        deduped,
+        db.listPapers(),
+        buildHydratedSeedMetadataMap(),
+        db.getPaperHeadPagesTextMap(1)
+      )
+      return { items: annotated, total: annotated.length, warnings: [] }
+    } catch (err) {
+      if (err instanceof ScholarInboxError && err.sessionExpired) {
+        return { items: [], total: 0, warnings: [err.message], sessionExpired: true }
+      }
+      throw err
+    }
+  })
+
+  registerIpc(
+    'scholar-inbox:toggle-bookmark',
+    async (_e, paperId: string, bookmarked: boolean) => {
+      assertScholarInboxEnabled()
+      return scholarInboxClient.toggleBookmark(paperId, bookmarked)
+    }
+  )
+
+  registerIpc('scholar-inbox:dismiss-paper', (_e, input: ScholarInboxDismissInput) => {
+    const ctx = buildScholarInboxContext(
+      input.projectId,
+      input.folderId,
+      input.excludedSeedIds
+    )
+    return recordPaperDismissal({
+      db,
+      item: input.item,
+      mode: input.mode,
+      profile: ctx.profile
+    })
+  })
+
+  registerIpc('scholar-inbox:get-feedback', () => {
+    return summarizeFeedbackState(db.getScholarInboxFeedbackState())
+  })
+
+  registerIpc('scholar-inbox:restore-dismissed', (_e, key: string) => {
+    return restoreDismissedPaper(db, key)
+  })
+
+  registerIpc('scholar-inbox:clear-feedback', (_e, scopeKey?: string | null) => {
+    return clearScholarInboxFeedback(db, scopeKey ?? null)
+  })
 
   // ---- Safe Storage & Cache Cleanup ----
 

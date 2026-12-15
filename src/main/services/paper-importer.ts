@@ -8,19 +8,21 @@ import type {
   ImportIdentifierResult,
   LocalImportBatchResult,
   LocalPathsInspectResult,
+  PaperLocationScope,
   PaperRecord,
   PaperSourceType
 } from '@shared/types'
 import type { PaperLensDatabase } from '../db/database'
 import { fetchArxivWithRetry } from './arxiv-http'
 import { parsePaperIdentifier } from './identifier-parser'
+import { resolveOpenPdfFallback } from './paper-discovery'
 import { trashFileSafely, trashFilesSafely, type SafeTrashItemResult } from './safe-trash'
 
 export class DuplicatePaperError extends Error {
   readonly existingPaper: PaperRecord
 
   constructor(existingPaper: PaperRecord) {
-    super(`文献「${existingPaper.title}」已在文献库中，不允许重复导入`)
+    super(`文献「${existingPaper.title}」已在当前文件夹中，不允许重复导入`)
     this.name = 'DuplicatePaperError'
     this.existingPaper = existingPaper
   }
@@ -190,23 +192,38 @@ export class PaperImporter {
     fs.mkdirSync(this.libraryRoot, { recursive: true })
   }
 
-  private findDuplicatePaper(params: {
+  private resolveTargetLocation(
+    projectId?: string | null,
+    folderId?: string | null
+  ): PaperLocationScope {
+    return this.db.normalizePaperLocation(projectId, folderId)
+  }
+
+  /**
+   * Location-scoped deduplication: allows importing the same PDF into different projects/folders,
+   * while strictly blocking duplicates (by source ID, content hash, or normalized title) within the same folder.
+   */
+  private findDuplicatePaperInLocation(params: {
+    location: PaperLocationScope
     contentHash?: string
     sourceType?: PaperSourceType
     sourceId?: string | null
+    title?: string | null
   }): PaperRecord | null {
+    const { location } = params
+
     if (params.sourceType && params.sourceType !== 'local' && params.sourceId) {
       const normalized = normalizeSourceId(params.sourceType, params.sourceId)
-      const bySource = this.db.findPaperBySource(params.sourceType, normalized)
+      const bySource = this.db.findPaperBySource(params.sourceType, normalized, location)
       if (bySource) return bySource
     }
 
     if (params.contentHash) {
-      const byHash = this.db.findPaperByContentHash(params.contentHash)
+      const byHash = this.db.findPaperByContentHash(params.contentHash, location)
       if (byHash) return byHash
 
-      // Lazily backfill content_hash for legacy papers imported prior to hash tracking
-      const missing = this.db.listPapersMissingContentHash()
+      // Lazily backfill content_hash for legacy papers in the same target location
+      const missing = this.db.listPapersMissingContentHash(location)
       for (const row of missing) {
         const resolvedPath = this.resolvePaperPdfPath(row.id, row.filePath)
         if (!resolvedPath) continue
@@ -222,7 +239,44 @@ export class PaperImporter {
       }
     }
 
+    if (params.title?.trim()) {
+      const byTitle = this.db.findPaperByTitle(params.title, location)
+      if (byTitle) return byTitle
+    }
+
     return null
+  }
+
+  private persistPdfBytesAndCreatePaper(params: {
+    pdfBytes: Buffer
+    contentHash: string
+    location: PaperLocationScope
+    title: string
+    authors?: string[]
+    abstract?: string
+    sourceType?: PaperSourceType
+    sourceId?: string | null
+    tags?: string[]
+  }): PaperRecord {
+    const id = uuidv4()
+    const paperDir = path.join(this.libraryRoot, id)
+    fs.mkdirSync(paperDir, { recursive: true })
+    const destPath = path.join(paperDir, 'source.pdf')
+    fs.writeFileSync(destPath, params.pdfBytes)
+
+    return this.db.createPaper({
+      id,
+      projectId: params.location.projectId,
+      folderId: params.location.folderId,
+      title: params.title,
+      authors: params.authors ?? [],
+      abstract: params.abstract ?? '',
+      sourceType: params.sourceType ?? 'local',
+      sourceId: params.sourceId ?? null,
+      contentHash: params.contentHash,
+      filePath: destPath,
+      tags: params.tags ?? []
+    })
   }
 
   importLocalPdf(
@@ -241,36 +295,32 @@ export class PaperImporter {
     if (!fs.existsSync(sourceFilePath)) {
       throw new Error(`找不到本地 PDF 文件：${sourceFilePath}`)
     }
+    const location = this.resolveTargetLocation(overrideMeta?.projectId, overrideMeta?.folderId)
+    const fallbackTitle = path.basename(sourceFilePath, path.extname(sourceFilePath))
+    const resolvedTitle = overrideMeta?.title?.trim() || fallbackTitle
     const pdfBytes = fs.readFileSync(sourceFilePath)
     const contentHash = computePdfHash(pdfBytes)
-    const duplicate = this.findDuplicatePaper({
+    const duplicate = this.findDuplicatePaperInLocation({
+      location,
       contentHash,
       sourceType: overrideMeta?.sourceType,
-      sourceId: overrideMeta?.sourceId
+      sourceId: overrideMeta?.sourceId,
+      title: resolvedTitle
     })
     if (duplicate) {
       throw new DuplicatePaperError(duplicate)
     }
 
-    const id = uuidv4()
-    const paperDir = path.join(this.libraryRoot, id)
-    fs.mkdirSync(paperDir, { recursive: true })
-    const destPath = path.join(paperDir, 'source.pdf')
-    fs.writeFileSync(destPath, pdfBytes)
-
-    const fallbackTitle = path.basename(sourceFilePath, path.extname(sourceFilePath))
-    return this.db.createPaper({
-      id,
-      projectId: overrideMeta?.projectId ?? null,
-      folderId: overrideMeta?.folderId ?? null,
-      title: overrideMeta?.title?.trim() || fallbackTitle,
-      authors: overrideMeta?.authors ?? [],
-      abstract: overrideMeta?.abstract ?? '',
-      sourceType: overrideMeta?.sourceType ?? 'local',
-      sourceId: overrideMeta?.sourceId ?? null,
+    return this.persistPdfBytesAndCreatePaper({
+      pdfBytes,
       contentHash,
-      filePath: destPath,
-      tags: overrideMeta?.tags ?? []
+      location,
+      title: resolvedTitle,
+      authors: overrideMeta?.authors,
+      abstract: overrideMeta?.abstract,
+      sourceType: overrideMeta?.sourceType,
+      sourceId: overrideMeta?.sourceId,
+      tags: overrideMeta?.tags
     })
   }
 
@@ -291,11 +341,16 @@ export class PaperImporter {
       tags?: string[]
     }
   ): Promise<PaperRecord> {
+    const location = this.resolveTargetLocation(overrideMeta?.projectId, overrideMeta?.folderId)
+    const fallbackTitle = path.basename(sourceFilePath, path.extname(sourceFilePath))
+    const resolvedTitle = overrideMeta?.title?.trim() || fallbackTitle
     const contentHash = await computeFileSha256Async(sourceFilePath)
-    const duplicate = this.findDuplicatePaper({
+    const duplicate = this.findDuplicatePaperInLocation({
+      location,
       contentHash,
       sourceType: overrideMeta?.sourceType,
-      sourceId: overrideMeta?.sourceId
+      sourceId: overrideMeta?.sourceId,
+      title: resolvedTitle
     })
     if (duplicate) {
       throw new DuplicatePaperError(duplicate)
@@ -307,12 +362,11 @@ export class PaperImporter {
     const destPath = path.join(paperDir, 'source.pdf')
     await fs.promises.copyFile(sourceFilePath, destPath)
 
-    const fallbackTitle = path.basename(sourceFilePath, path.extname(sourceFilePath))
     return this.db.createPaper({
       id,
-      projectId: overrideMeta?.projectId ?? null,
-      folderId: overrideMeta?.folderId ?? null,
-      title: overrideMeta?.title?.trim() || fallbackTitle,
+      projectId: location.projectId,
+      folderId: location.folderId,
+      title: resolvedTitle,
       authors: overrideMeta?.authors ?? [],
       abstract: overrideMeta?.abstract ?? '',
       sourceType: overrideMeta?.sourceType ?? 'local',
@@ -329,28 +383,25 @@ export class PaperImporter {
     projectId?: string | null,
     folderId?: string | null
   ): PaperRecord {
+    const location = this.resolveTargetLocation(projectId, folderId)
+    const fallbackTitle = path.basename(fileName, path.extname(fileName))
     const pdfBytes = Buffer.from(buffer)
     const contentHash = computePdfHash(pdfBytes)
-    const duplicate = this.findDuplicatePaper({ contentHash })
+    const duplicate = this.findDuplicatePaperInLocation({
+      location,
+      contentHash,
+      title: fallbackTitle
+    })
     if (duplicate) {
       throw new DuplicatePaperError(duplicate)
     }
 
-    const id = uuidv4()
-    const paperDir = path.join(this.libraryRoot, id)
-    fs.mkdirSync(paperDir, { recursive: true })
-    const destPath = path.join(paperDir, 'source.pdf')
-    fs.writeFileSync(destPath, pdfBytes)
-
-    const fallbackTitle = path.basename(fileName, path.extname(fileName))
-    return this.db.createPaper({
-      id,
-      projectId: projectId ?? null,
-      folderId: folderId ?? null,
-      title: fallbackTitle,
-      sourceType: 'local',
+    return this.persistPdfBytesAndCreatePaper({
+      pdfBytes,
       contentHash,
-      filePath: destPath
+      location,
+      title: fallbackTitle,
+      sourceType: 'local'
     })
   }
 
@@ -464,23 +515,27 @@ export class PaperImporter {
       return { paper }
     }
 
-    if (item.doi) {
-      const existingByDoi = this.findDuplicatePaper({
-        sourceType: 'doi',
-        sourceId: item.doi
-      })
-      if (existingByDoi) {
-        throw new DuplicatePaperError(existingByDoi)
-      }
+    const location = this.resolveTargetLocation(projectId, folderId)
+    const existingPreCheck = this.findDuplicatePaperInLocation({
+      location,
+      sourceType: item.doi ? 'doi' : undefined,
+      sourceId: item.doi ?? null,
+      title: item.title
+    })
+    if (existingPreCheck) {
+      throw new DuplicatePaperError(existingPreCheck)
     }
 
-    if (item.pdfUrl) {
+    const tryDownloadDirectPdf = async (
+      pdfUrl: string,
+      doiOverride: string | null
+    ): Promise<PaperRecord | null> => {
       try {
         const controller = new AbortController()
         const timer = setTimeout(() => controller.abort(), 20000)
         let pdfRes: Response
         try {
-          pdfRes = await fetch(item.pdfUrl, {
+          pdfRes = await fetch(pdfUrl, {
             headers: { 'User-Agent': 'PaperLens/0.2 (Academic Companion)' },
             signal: controller.signal
           })
@@ -495,44 +550,60 @@ export class PaperImporter {
             pdfBytes.subarray(0, 5).toString('ascii').startsWith('%PDF')
           ) {
             const contentHash = computePdfHash(pdfBytes)
-            const existingByHash = this.findDuplicatePaper({ contentHash })
+            const existingByHash = this.findDuplicatePaperInLocation({
+              location,
+              contentHash,
+              title: item.title
+            })
             if (existingByHash) {
               throw new DuplicatePaperError(existingByHash)
             }
 
-            const id = uuidv4()
-            const paperDir = path.join(this.libraryRoot, id)
-            fs.mkdirSync(paperDir, { recursive: true })
-            const destPath = path.join(paperDir, 'source.pdf')
-            fs.writeFileSync(destPath, pdfBytes)
-
-            const paper = this.db.createPaper({
-              id,
-              projectId: projectId ?? null,
-              folderId: folderId ?? null,
+            return this.persistPdfBytesAndCreatePaper({
+              pdfBytes,
+              contentHash,
+              location,
               title: item.title,
               authors: item.authors,
               abstract: item.abstract,
-              sourceType: item.doi ? 'doi' : 'local',
-              sourceId: item.doi ?? null,
-              contentHash,
-              filePath: destPath,
+              sourceType: doiOverride ? 'doi' : 'local',
+              sourceId: doiOverride,
               tags: item.venue ? [item.venue] : []
             })
-            return { paper }
           }
         }
       } catch (err) {
         if (err instanceof DuplicatePaperError) throw err
-        // Fall through to DOI resolution if available
       }
+      return null
+    }
+
+    if (item.pdfUrl) {
+      const paper = await tryDownloadDirectPdf(item.pdfUrl, item.doi ?? null)
+      if (paper) return { paper }
     }
 
     if (item.doi) {
-      return this.importDoi(item.doi, projectId, folderId)
+      const doiRes = await this.importDoi(item.doi, projectId, folderId)
+      if (doiRes.paper || doiRes.duplicate) return doiRes
     }
 
-    throw new Error('该文献暂无可直接下载的开放获取 PDF，请点击「打开原文页」获取后手动导入')
+    // Silent OpenAlex + arXiv fallback when direct PDF/arXiv link is absent (e.g., Scholar Inbox items)
+    const openAlexApiKey = this.db.getAppSettings().openAlexApiKey?.trim() || ''
+    const fallback = await resolveOpenPdfFallback(item, openAlexApiKey).catch(() => null)
+    if (fallback?.arxivId) {
+      const paper = await this.importArxiv(fallback.arxivId, projectId, folderId)
+      return { paper }
+    }
+    if (fallback?.pdfUrl) {
+      const paper = await tryDownloadDirectPdf(fallback.pdfUrl, fallback.doi ?? item.doi ?? null)
+      if (paper) return { paper }
+    }
+
+    return {
+      requiresLocalPdf: true,
+      message: '该文献暂无开放获取 PDF 直链，请点击「原文」下载后手动导入'
+    }
   }
 
   private async importArxiv(
@@ -540,7 +611,9 @@ export class PaperImporter {
     projectId?: string | null,
     folderId?: string | null
   ): Promise<PaperRecord> {
-    const existingBySource = this.findDuplicatePaper({
+    const location = this.resolveTargetLocation(projectId, folderId)
+    const existingBySource = this.findDuplicatePaperInLocation({
+      location,
       sourceType: 'arxiv',
       sourceId: arxivId
     })
@@ -562,6 +635,11 @@ export class PaperImporter {
       (m) => decodeXmlText(m[1]).trim()
     )
 
+    const existingByTitle = this.findDuplicatePaperInLocation({ location, title })
+    if (existingByTitle) {
+      throw new DuplicatePaperError(existingByTitle)
+    }
+
     const pdfUrl = `https://arxiv.org/pdf/${encodeURIComponent(arxivId)}.pdf`
     const pdfRes = await fetch(pdfUrl, {
       headers: { 'User-Agent': 'PaperLens/0.1 (Academic Companion)' }
@@ -575,28 +653,20 @@ export class PaperImporter {
     }
 
     const contentHash = computePdfHash(pdfBytes)
-    const existingByHash = this.findDuplicatePaper({ contentHash })
+    const existingByHash = this.findDuplicatePaperInLocation({ location, contentHash, title })
     if (existingByHash) {
       throw new DuplicatePaperError(existingByHash)
     }
 
-    const id = uuidv4()
-    const paperDir = path.join(this.libraryRoot, id)
-    fs.mkdirSync(paperDir, { recursive: true })
-    const destPath = path.join(paperDir, 'source.pdf')
-    fs.writeFileSync(destPath, pdfBytes)
-
-    return this.db.createPaper({
-      id,
-      projectId: projectId ?? null,
-      folderId: folderId ?? null,
+    return this.persistPdfBytesAndCreatePaper({
+      pdfBytes,
+      contentHash,
+      location,
       title,
       authors,
       abstract,
       sourceType: 'arxiv',
       sourceId: arxivId,
-      contentHash,
-      filePath: destPath,
       tags: ['arXiv']
     })
   }
@@ -606,7 +676,9 @@ export class PaperImporter {
     projectId?: string | null,
     folderId?: string | null
   ): Promise<ImportIdentifierResult> {
-    const existingBySource = this.findDuplicatePaper({
+    const location = this.resolveTargetLocation(projectId, folderId)
+    const existingBySource = this.findDuplicatePaperInLocation({
+      location,
       sourceType: 'doi',
       sourceId: doi
     })
@@ -635,6 +707,11 @@ export class PaperImporter {
       .map((a) => [a.given, a.family].filter(Boolean).join(' ').trim())
       .filter(Boolean)
 
+    const existingByTitle = this.findDuplicatePaperInLocation({ location, title })
+    if (existingByTitle) {
+      throw new DuplicatePaperError(existingByTitle)
+    }
+
     // Try Semantic Scholar open access PDF
     const openAccessPdfUrl = await this.findOpenAccessPdfByDoi(doi)
     if (openAccessPdfUrl) {
@@ -646,28 +723,20 @@ export class PaperImporter {
           const pdfBytes = Buffer.from(await pdfRes.arrayBuffer())
           if (pdfBytes.length > 1024 && pdfBytes.subarray(0, 5).toString('ascii').startsWith('%PDF')) {
             const contentHash = computePdfHash(pdfBytes)
-            const existingByHash = this.findDuplicatePaper({ contentHash })
+            const existingByHash = this.findDuplicatePaperInLocation({ location, contentHash, title })
             if (existingByHash) {
               throw new DuplicatePaperError(existingByHash)
             }
 
-            const id = uuidv4()
-            const paperDir = path.join(this.libraryRoot, id)
-            fs.mkdirSync(paperDir, { recursive: true })
-            const destPath = path.join(paperDir, 'source.pdf')
-            fs.writeFileSync(destPath, pdfBytes)
-
-            const paper = this.db.createPaper({
-              id,
-              projectId: projectId ?? null,
-              folderId: folderId ?? null,
+            const paper = this.persistPdfBytesAndCreatePaper({
+              pdfBytes,
+              contentHash,
+              location,
               title,
               authors,
               abstract,
               sourceType: 'doi',
               sourceId: doi,
-              contentHash,
-              filePath: destPath,
               tags: ['DOI']
             })
             return { paper }

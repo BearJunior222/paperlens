@@ -22,9 +22,17 @@ import {
   PaperRecord,
   ProjectFolderRecord,
   ProjectRecord,
+  type PythonVerifyProgressEvent,
   SaveModelProfileInput,
   SaveProjectFolderInput,
   SaveProjectInput,
+  type ScholarInboxAnchorSummary,
+  type ScholarInboxCollection,
+  type ScholarInboxSearchMode,
+  type ScholarInboxSortMode,
+  type ScholarInboxStatus,
+  type ScholarInboxTabId,
+  type ScholarInboxTimeWindow,
   SettingsTabId,
   StreamEvent,
   ThreadAttachment
@@ -53,12 +61,48 @@ let activeDiscoveryQueueSignal: TranslationQueueSignal | null = null
 const dispatchingFollowUpThreads = new Set<string>()
 
 export interface DiscoverySessionState {
+  activeSource: 'builtin' | 'scholar-inbox'
   query: string
   sort: DiscoverySort
   onlyOpenPdf: boolean
   hasSearched: boolean
   items: DiscoveryPaperItem[]
   warnings: string[]
+}
+
+export interface ScholarInboxSessionState {
+  status: ScholarInboxStatus | null
+  activeTab: ScholarInboxTabId
+  digestDate: string // '' = latest, otherwise 'MM-DD-YYYY'
+  digestResolvedDate: string | null
+  digestSortMode: ScholarInboxSortMode
+  digestLoaded: boolean
+  digestItems: DiscoveryPaperItem[]
+  digestWarnings: string[]
+  digestAnchor: ScholarInboxAnchorSummary | null
+  alignedLoaded: boolean
+  alignedScopeKey: string | null
+  alignedTimeWindow: ScholarInboxTimeWindow | null
+  alignedItems: DiscoveryPaperItem[]
+  alignedWarnings: string[]
+  alignedAnchor: ScholarInboxAnchorSummary | null
+  excludedSeedIds: string[]
+  trendingCategory: string
+  trendingDays: number
+  trendingSortMode: ScholarInboxSortMode
+  trendingLoaded: boolean
+  trendingItems: DiscoveryPaperItem[]
+  trendingWarnings: string[]
+  collectionsLoaded: boolean
+  collections: ScholarInboxCollection[]
+  selectedCollectionId: string | null
+  collectionItems: DiscoveryPaperItem[]
+  collectionWarnings: string[]
+  searchQuery: string
+  searchMode: ScholarInboxSearchMode
+  searchHasSearched: boolean
+  searchItems: DiscoveryPaperItem[]
+  searchWarnings: string[]
 }
 
 interface ThreadStreamState {
@@ -103,6 +147,7 @@ interface AppState {
   activeThreadId: string | null
   messagesByThread: Record<string, ChatMessage[]>
   streamsByThread: Record<string, ThreadStreamState | undefined>
+  pythonVerifyByMessage: Record<string, PythonVerifyProgressEvent | undefined>
   queuedFollowUpsByThread: FollowUpQueueMap
   queuePausedByThread: Record<string, boolean>
   floatingSnips: FloatingSnip[]
@@ -117,6 +162,7 @@ interface AppState {
   discoveryTranslatingKeys: Record<string, true>
   discoveryQueueProgress: { completed: number; total: number } | null
   discoverySession: DiscoverySessionState
+  scholarInboxSession: ScholarInboxSessionState
 
   // Actions
   init: () => Promise<void>
@@ -200,6 +246,11 @@ interface AppState {
   handleBabelDocProgress: (event: BabelDocProgressEvent) => void
   cancelBabelDocJobs: () => Promise<void>
   setDiscoverySession: (patch: Partial<DiscoverySessionState>) => void
+  setScholarInboxSession: (
+    patch:
+      | Partial<ScholarInboxSessionState>
+      | ((prev: ScholarInboxSessionState) => Partial<ScholarInboxSessionState>)
+  ) => void
   hydrateCachedDiscoveryTranslations: (keys: string[]) => Promise<Record<string, DiscoveryTranslationEntry>>
   enqueueDiscoveryTranslations: (
     items: DiscoveryTranslateInputItem[],
@@ -222,6 +273,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   appSettings: {
     readerPersona: '',
     pythonPath: '',
+    autoVerifyPythonCode: true,
     shortcuts: { ...DEFAULT_SHORTCUTS },
     defaultSettingsTab: 'models',
     visionHandoffToText: false,
@@ -239,6 +291,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   activeThreadId: null,
   messagesByThread: {},
   streamsByThread: {},
+  pythonVerifyByMessage: {},
   queuedFollowUpsByThread: {},
   queuePausedByThread: {},
   floatingSnips: [],
@@ -251,12 +304,47 @@ export const useAppStore = create<AppState>((set, get) => ({
   discoveryTranslatingKeys: {},
   discoveryQueueProgress: null,
   discoverySession: {
+    activeSource: 'builtin',
     query: '',
     sort: 'relevance',
     onlyOpenPdf: false,
     hasSearched: false,
     items: [],
     warnings: []
+  },
+  scholarInboxSession: {
+    status: null,
+    activeTab: 'digest',
+    digestDate: '',
+    digestResolvedDate: null,
+    digestSortMode: 'aligned',
+    digestLoaded: false,
+    digestItems: [],
+    digestWarnings: [],
+    digestAnchor: null,
+    alignedLoaded: false,
+    alignedScopeKey: null,
+    alignedTimeWindow: null,
+    alignedItems: [],
+    alignedWarnings: [],
+    alignedAnchor: null,
+    excludedSeedIds: [],
+    trendingCategory: 'ALL',
+    trendingDays: 7,
+    trendingSortMode: 'aligned',
+    trendingLoaded: false,
+    trendingItems: [],
+    trendingWarnings: [],
+    collectionsLoaded: false,
+    collections: [],
+    selectedCollectionId: null,
+    collectionItems: [],
+    collectionWarnings: [],
+    searchQuery: '',
+    searchMode: 'keyword',
+    searchHasSearched: false,
+    searchItems: [],
+    searchWarnings: []
   },
 
   init: async () => {
@@ -276,6 +364,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const normalizedSettings: AppSettings = {
         readerPersona: appSettings.readerPersona ?? '',
         pythonPath: appSettings.pythonPath ?? get().appSettings.pythonPath,
+        autoVerifyPythonCode: appSettings.autoVerifyPythonCode ?? true,
         shortcuts: resolveShortcuts(appSettings.shortcuts),
         defaultSettingsTab: (appSettings.defaultSettingsTab as SettingsTabId | undefined) ?? 'models',
         visionHandoffToText: Boolean(appSettings.visionHandoffToText),
@@ -379,27 +468,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     projectId: string | null,
     folderId: string | null = null
   ) => {
-    const updated = await window.api.papers.updateMeta(paperId, {
-      projectId,
-      folderId: projectId ? folderId : null
-    })
-    if (!updated) return
-    set((state) => ({
-      papers: state.papers.map((p) => (p.id === paperId ? updated : p))
-    }))
-    const projectName = projectId
-      ? get().projects.find((p) => p.id === projectId)?.name ?? '目标项目'
-      : '未归类'
-    const folderName =
-      projectId && updated.folderId
-        ? get().folders.find((f) => f.id === updated.folderId)?.name ?? null
-        : null
-    get().showToast(
-      folderName
-        ? `已将文献移动至「${projectName} / ${folderName}」`
-        : `已将文献移动至「${projectName}」`,
-      'success'
-    )
+    await get().assignPapersLocation([paperId], projectId, folderId)
   },
 
   assignPapersLocation: async (
@@ -409,43 +478,55 @@ export const useAppStore = create<AppState>((set, get) => ({
   ) => {
     const uniqueIds = Array.from(new Set(paperIds.filter(Boolean)))
     if (uniqueIds.length === 0) return
-    if (uniqueIds.length === 1) {
-      await get().assignPaperLocation(uniqueIds[0], projectId, folderId)
-      return
+
+    const res = await window.api.papers.batchMove(uniqueIds, projectId, projectId ? folderId : null)
+    const moved = res?.moved ?? []
+    const skippedDuplicates = res?.skippedDuplicates ?? []
+    const skippedSameLocation = res?.skippedSameLocation ?? 0
+
+    if (moved.length > 0) {
+      const updatedMap = new Map(moved.map((p) => [p.id, p]))
+      set((state) => ({
+        papers: state.papers.map((p) => updatedMap.get(p.id) ?? p)
+      }))
     }
-
-    const updated =
-      typeof window.api.papers.batchMove === 'function'
-        ? await window.api.papers.batchMove(uniqueIds, projectId, projectId ? folderId : null)
-        : (
-            await Promise.all(
-              uniqueIds.map((id) =>
-                window.api.papers.updateMeta(id, {
-                  projectId,
-                  folderId: projectId ? folderId : null
-                })
-              )
-            )
-          ).filter((p): p is PaperRecord => Boolean(p))
-
-    if (updated.length === 0) return
-    const updatedMap = new Map(updated.map((p) => [p.id, p]))
-    set((state) => ({
-      papers: state.papers.map((p) => updatedMap.get(p.id) ?? p)
-    }))
 
     const projectName = projectId
       ? get().projects.find((p) => p.id === projectId)?.name ?? '目标项目'
       : '未归类'
-    const resolvedFolderId = updated[0]?.folderId ?? null
+    const resolvedFolderId = moved[0]?.folderId ?? (projectId ? folderId : null)
     const folderName =
       projectId && resolvedFolderId
         ? get().folders.find((f) => f.id === resolvedFolderId)?.name ?? null
         : null
+    const targetLabel = folderName ? `${projectName} / ${folderName}` : projectName
+
+    if (skippedDuplicates.length > 0) {
+      if (moved.length > 0) {
+        get().showToast(
+          `熊二大人在目标目录发现相同 PDF，已移动 ${moved.length} 篇至「${targetLabel}」，拒绝移入 ${skippedDuplicates.length} 篇重复文献`,
+          'info'
+        )
+      } else {
+        get().showToast(
+          `熊二大人在目标目录发现相同 PDF，拒绝移入（${skippedDuplicates.length} 篇重复文献）`,
+          'error'
+        )
+      }
+      return
+    }
+
+    if (moved.length === 0) {
+      if (skippedSameLocation > 0) {
+        get().showToast(`所选文献已在「${targetLabel}」中`, 'info')
+      }
+      return
+    }
+
     get().showToast(
-      folderName
-        ? `已将 ${updated.length} 篇文献移动至「${projectName} / ${folderName}」`
-        : `已将 ${updated.length} 篇文献移动至「${projectName}」`,
+      moved.length === 1
+        ? `已将文献移动至「${targetLabel}」`
+        : `已将 ${moved.length} 篇文献移动至「${targetLabel}」`,
       'success'
     )
   },
@@ -645,6 +726,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     const normalized: AppSettings = {
       ...prev,
       ...saved,
+      autoVerifyPythonCode:
+        saved.autoVerifyPythonCode ??
+        patch.autoVerifyPythonCode ??
+        prev.autoVerifyPythonCode ??
+        true,
       shortcuts: resolveShortcuts(saved.shortcuts ?? patch.shortcuts ?? prev.shortcuts),
       defaultSettingsTab:
         saved.defaultSettingsTab ??
@@ -1327,6 +1413,19 @@ export const useAppStore = create<AppState>((set, get) => ({
       return
     }
 
+    if (event.type === 'python_verify') {
+      const pv = event.pythonVerify
+      const targetMsgId = pv?.messageId ?? event.messageId
+      if (!pv || !targetMsgId) return
+      set((state) => ({
+        pythonVerifyByMessage: {
+          ...state.pythonVerifyByMessage,
+          [targetMsgId]: pv
+        }
+      }))
+      return
+    }
+
     if (event.type === 'message_updated') {
       if (!event.messageId || typeof event.content !== 'string') return
       set((state) => {
@@ -1452,6 +1551,15 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((state) => ({
       discoverySession: { ...state.discoverySession, ...patch }
     }))
+  },
+
+  setScholarInboxSession: (patch) => {
+    set((state) => {
+      const resolved = typeof patch === 'function' ? patch(state.scholarInboxSession) : patch
+      return {
+        scholarInboxSession: { ...state.scholarInboxSession, ...resolved }
+      }
+    })
   },
 
   hydrateCachedDiscoveryTranslations: async (keys: string[]) => {

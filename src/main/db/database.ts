@@ -7,6 +7,7 @@ import type {
   AddAttachmentInput,
   AppSettings,
   BabelDocPluginConfig,
+  BatchMovePapersResult,
   BreakdownDepth,
   BreakdownThread,
   ChatMessage,
@@ -21,6 +22,7 @@ import type {
   NotationItem,
   OutlineNode,
   PaperDigest,
+  PaperLocationScope,
   PaperPageBlock,
   PaperPageIndex,
   PaperRecord,
@@ -30,6 +32,9 @@ import type {
   SaveModelProfileInput,
   SaveProjectFolderInput,
   SaveProjectInput,
+  ScholarInboxDismissedPaper,
+  ScholarInboxFreshnessMode,
+  ScholarInboxPluginConfig,
   SectionSummary,
   SettingsTabId,
   ThreadAttachment
@@ -665,6 +670,15 @@ export class PaperLensDatabase {
     return folder && folder.projectId === projectId ? folder.id : null
   }
 
+  normalizePaperLocation(
+    projectId?: string | null,
+    folderId?: string | null
+  ): PaperLocationScope {
+    const validProjectId = projectId && this.getProject(projectId) ? projectId : null
+    const validFolderId = this.resolveValidFolderId(validProjectId, folderId)
+    return { projectId: validProjectId, folderId: validFolderId }
+  }
+
   private isDescendantFolder(ancestorId: string, candidateId: string): boolean {
     let cursor = this.getProjectFolder(candidateId)
     const visited = new Set<string>()
@@ -737,15 +751,47 @@ export class PaperLensDatabase {
     if (!existing) return false
 
     const fallbackParentId = existing.parentId
-    // Safely move child papers and direct subfolders up to parent folder (or project root when null)
-    const movePapersStmt = this.db.prepare('UPDATE papers SET folder_id = ? WHERE folder_id = ?')
-    movePapersStmt.run([fallbackParentId, id])
-    movePapersStmt.free()
+    const now = Date.now()
+
+    // Collect normalized titles already living in the destination parent directory
+    const parentRows = this.queryAll<{ title: string }>(
+      fallbackParentId
+        ? 'SELECT title FROM papers WHERE project_id = ? AND folder_id = ?'
+        : 'SELECT title FROM papers WHERE project_id = ? AND folder_id IS NULL',
+      fallbackParentId ? [existing.projectId, fallbackParentId] : [existing.projectId]
+    )
+    const occupiedTitleKeys = new Set<string>()
+    for (const r of parentRows) {
+      const k = normalizePaperTitleKey(String(r.title ?? ''))
+      if (k) occupiedTitleKeys.add(k)
+    }
+
+    // Safely move child papers up to parent folder (or project root when null),
+    // preserving all notes and disambiguating colliding titles as `xxx (1)`, `xxx (2)`, ...
+    const promotedPapers = this.queryAll<{ id: string; title: string }>(
+      'SELECT id, title FROM papers WHERE folder_id = ? ORDER BY created_at ASC, id ASC',
+      [id]
+    )
+    const moveRenameStmt = this.db.prepare(
+      'UPDATE papers SET folder_id = ?, title = ?, updated_at = ? WHERE id = ?'
+    )
+    for (const p of promotedPapers) {
+      const origTitle = String(p.title ?? '')
+      const origKey = normalizePaperTitleKey(origTitle)
+      let nextTitle = origTitle
+      if (origKey && occupiedTitleKeys.has(origKey)) {
+        nextTitle = disambiguatePaperTitle(origTitle, occupiedTitleKeys)
+      }
+      const nextKey = normalizePaperTitleKey(nextTitle)
+      if (nextKey) occupiedTitleKeys.add(nextKey)
+      moveRenameStmt.run([fallbackParentId, nextTitle, now, String(p.id)])
+    }
+    moveRenameStmt.free()
 
     const moveChildrenStmt = this.db.prepare(
       'UPDATE project_folders SET parent_id = ?, updated_at = ? WHERE parent_id = ?'
     )
-    moveChildrenStmt.run([fallbackParentId, Date.now(), id])
+    moveChildrenStmt.run([fallbackParentId, now, id])
     moveChildrenStmt.free()
 
     const delStmt = this.db.prepare('DELETE FROM project_folders WHERE id = ?')
@@ -805,18 +851,49 @@ export class PaperLensDatabase {
     return row ? this.mapPaper(row) : null
   }
 
-  findPaperByContentHash(contentHash: string): PaperRecord | null {
+  findPaperByContentHash(
+    contentHash: string,
+    location?: PaperLocationScope
+  ): PaperRecord | null {
     if (!contentHash) return null
+    if (location) {
+      const loc = this.normalizePaperLocation(location.projectId, location.folderId)
+      const row = this.queryOne(
+        `SELECT * FROM papers
+         WHERE content_hash = ?
+           AND COALESCE(project_id, '') = COALESCE(?, '')
+           AND COALESCE(folder_id, '') = COALESCE(?, '')
+         LIMIT 1`,
+        [contentHash, loc.projectId, loc.folderId]
+      )
+      return row ? this.mapPaper(row) : null
+    }
     const row = this.queryOne('SELECT * FROM papers WHERE content_hash = ? LIMIT 1', [contentHash])
     return row ? this.mapPaper(row) : null
   }
 
-  findPaperBySource(sourceType: PaperSourceType, normalizedSourceId: string): PaperRecord | null {
+  findPaperBySource(
+    sourceType: PaperSourceType,
+    normalizedSourceId: string,
+    location?: PaperLocationScope
+  ): PaperRecord | null {
     if (!normalizedSourceId || sourceType === 'local') return null
-    const rows = this.queryAll<Record<string, unknown>>(
-      'SELECT * FROM papers WHERE source_type = ? AND source_id IS NOT NULL',
-      [sourceType]
-    )
+    const loc = location
+      ? this.normalizePaperLocation(location.projectId, location.folderId)
+      : null
+    const rows = loc
+      ? this.queryAll<Record<string, unknown>>(
+          `SELECT * FROM papers
+           WHERE source_type = ?
+             AND source_id IS NOT NULL
+             AND COALESCE(project_id, '') = COALESCE(?, '')
+             AND COALESCE(folder_id, '') = COALESCE(?, '')`,
+          [sourceType, loc.projectId, loc.folderId]
+        )
+      : this.queryAll<Record<string, unknown>>(
+          'SELECT * FROM papers WHERE source_type = ? AND source_id IS NOT NULL',
+          [sourceType]
+        )
     for (const row of rows) {
       const rawId = typeof row.source_id === 'string' ? row.source_id.trim().toLowerCase() : ''
       if (!rawId) continue
@@ -828,10 +905,45 @@ export class PaperLensDatabase {
     return null
   }
 
-  listPapersMissingContentHash(): Array<{ id: string; filePath: string }> {
-    const rows = this.queryAll<{ id: string; file_path: string }>(
-      "SELECT id, file_path FROM papers WHERE content_hash IS NULL OR content_hash = ''"
-    )
+  findPaperByTitle(title: string, location?: PaperLocationScope): PaperRecord | null {
+    const targetKey = normalizePaperTitleKey(title)
+    if (!targetKey) return null
+    const loc = location
+      ? this.normalizePaperLocation(location.projectId, location.folderId)
+      : null
+    const rows = loc
+      ? this.queryAll<Record<string, unknown>>(
+          `SELECT * FROM papers
+           WHERE COALESCE(project_id, '') = COALESCE(?, '')
+             AND COALESCE(folder_id, '') = COALESCE(?, '')`,
+          [loc.projectId, loc.folderId]
+        )
+      : this.queryAll<Record<string, unknown>>('SELECT * FROM papers')
+    for (const row of rows) {
+      if (normalizePaperTitleKey(String(row.title ?? '')) === targetKey) {
+        return this.mapPaper(row)
+      }
+    }
+    return null
+  }
+
+  listPapersMissingContentHash(
+    location?: PaperLocationScope
+  ): Array<{ id: string; filePath: string }> {
+    const loc = location
+      ? this.normalizePaperLocation(location.projectId, location.folderId)
+      : null
+    const rows = loc
+      ? this.queryAll<{ id: string; file_path: string }>(
+          `SELECT id, file_path FROM papers
+           WHERE (content_hash IS NULL OR content_hash = '')
+             AND COALESCE(project_id, '') = COALESCE(?, '')
+             AND COALESCE(folder_id, '') = COALESCE(?, '')`,
+          [loc.projectId, loc.folderId]
+        )
+      : this.queryAll<{ id: string; file_path: string }>(
+          "SELECT id, file_path FROM papers WHERE content_hash IS NULL OR content_hash = ''"
+        )
     return rows.map((r) => ({ id: String(r.id), filePath: String(r.file_path ?? '') }))
   }
 
@@ -1156,35 +1268,126 @@ export class PaperLensDatabase {
 
   /**
    * Atomically moves multiple papers to a target project/folder (or unassigned when projectId is null)
-   * with a single SQLite persist() call.
+   * with same-folder duplicate protection (hash, sourceId, and normalized title) and a single persist().
    */
   movePapersLocation(
     paperIds: string[],
     projectId: string | null,
     folderId: string | null = null
-  ): PaperRecord[] {
+  ): BatchMovePapersResult {
     const uniqueIds = Array.from(new Set(paperIds.map((id) => id.trim()).filter(Boolean)))
-    if (uniqueIds.length === 0) return []
+    if (uniqueIds.length === 0) {
+      return { moved: [], skippedSameLocation: 0, skippedDuplicates: [] }
+    }
 
-    const validProjectId = projectId && this.getProject(projectId) ? projectId : null
-    const validFolderId = this.resolveValidFolderId(validProjectId, folderId)
+    const targetLoc = this.normalizePaperLocation(projectId, folderId)
     const now = Date.now()
+
+    // Snapshot existing papers already at the destination location
+    const targetRows = this.queryAll<{
+      id: string
+      title: string
+      content_hash: string | null
+      source_type: string
+      source_id: string | null
+    }>(
+      `SELECT id, title, content_hash, source_type, source_id FROM papers
+       WHERE COALESCE(project_id, '') = COALESCE(?, '')
+         AND COALESCE(folder_id, '') = COALESCE(?, '')`,
+      [targetLoc.projectId, targetLoc.folderId]
+    )
+    const targetHashes = new Set<string>()
+    const targetSources = new Set<string>()
+    const targetTitles = new Set<string>()
+
+    const makeSourceKey = (sourceType: string, sourceId: string | null): string | null => {
+      if (!sourceId || sourceType === 'local') return null
+      const norm = sourceId.trim().toLowerCase()
+      if (!norm) return null
+      const clean = sourceType === 'arxiv' ? norm.replace(/v\d+$/i, '') : norm
+      return `${sourceType}:${clean}`
+    }
+
+    for (const r of targetRows) {
+      if (r.content_hash) targetHashes.add(String(r.content_hash))
+      const sk = makeSourceKey(String(r.source_type ?? 'local'), r.source_id ? String(r.source_id) : null)
+      if (sk) targetSources.add(sk)
+      const tk = normalizePaperTitleKey(String(r.title ?? ''))
+      if (tk) targetTitles.add(tk)
+    }
+
+    let skippedSameLocation = 0
+    const skippedDuplicates: BatchMovePapersResult['skippedDuplicates'] = []
+    const movedIds: string[] = []
 
     const stmt = this.db.prepare(
       'UPDATE papers SET project_id = ?, folder_id = ?, updated_at = ? WHERE id = ?'
     )
     for (const pid of uniqueIds) {
-      stmt.run([validProjectId, validFolderId, now, pid])
+      const row = this.queryOne<{
+        id: string
+        project_id: string | null
+        folder_id: string | null
+        title: string
+        content_hash: string | null
+        source_type: string
+        source_id: string | null
+      }>(
+        'SELECT id, project_id, folder_id, title, content_hash, source_type, source_id FROM papers WHERE id = ?',
+        [pid]
+      )
+      if (!row) continue
+
+      const curLoc = this.normalizePaperLocation(
+        row.project_id ? String(row.project_id) : null,
+        row.folder_id ? String(row.folder_id) : null
+      )
+      if (
+        curLoc.projectId === targetLoc.projectId &&
+        curLoc.folderId === targetLoc.folderId
+      ) {
+        skippedSameLocation++
+        continue
+      }
+
+      const hash = row.content_hash ? String(row.content_hash) : ''
+      const sourceKey = makeSourceKey(
+        String(row.source_type ?? 'local'),
+        row.source_id ? String(row.source_id) : null
+      )
+      const titleStr = String(row.title ?? '')
+      const titleKey = normalizePaperTitleKey(titleStr)
+
+      if (hash && targetHashes.has(hash)) {
+        skippedDuplicates.push({ id: pid, title: titleStr, reason: 'hash' })
+        continue
+      }
+      if (sourceKey && targetSources.has(sourceKey)) {
+        skippedDuplicates.push({ id: pid, title: titleStr, reason: 'source' })
+        continue
+      }
+      if (titleKey && targetTitles.has(titleKey)) {
+        skippedDuplicates.push({ id: pid, title: titleStr, reason: 'title' })
+        continue
+      }
+
+      stmt.run([targetLoc.projectId, targetLoc.folderId, now, pid])
+      movedIds.push(pid)
+      if (hash) targetHashes.add(hash)
+      if (sourceKey) targetSources.add(sourceKey)
+      if (titleKey) targetTitles.add(titleKey)
     }
     stmt.free()
-    this.persist()
-
-    const updated: PaperRecord[] = []
-    for (const pid of uniqueIds) {
-      const rec = this.getPaper(pid)
-      if (rec) updated.push(rec)
+    if (movedIds.length > 0) {
+      this.persist()
     }
-    return updated
+
+    const moved: PaperRecord[] = []
+    for (const pid of movedIds) {
+      const rec = this.getPaper(pid)
+      if (rec) moved.push(rec)
+    }
+    return { moved, skippedSameLocation, skippedDuplicates }
   }
 
   /**
@@ -1799,15 +2002,20 @@ export class PaperLensDatabase {
         ? normalizeFollowUpRetentionCount(rawRetention)
         : DEFAULT_FOLLOWUP_RETENTION_COUNT
 
+    const openAlexKeyEnc = map.get('openAlexApiKeyEnc') ?? ''
+    const openAlexApiKey = openAlexKeyEnc ? this.cipher.decrypt(openAlexKeyEnc) : ''
+
     return {
       readerPersona: map.get('readerPersona') ?? '',
       pythonPath: map.get('pythonPath') ?? defaultPythonPath,
+      autoVerifyPythonCode: map.get('autoVerifyPythonCode') !== 'false',
       shortcuts: resolveShortcuts(storedShortcuts),
       defaultSettingsTab: normalizeSettingsTab(map.get('defaultSettingsTab')),
       enabledExtensions,
       visionHandoffToText: map.get('visionHandoffToText') === 'true',
       followUpSuggestionsEnabled,
-      followUpRetentionCount
+      followUpRetentionCount,
+      openAlexApiKey
     }
   }
 
@@ -1816,6 +2024,10 @@ export class PaperLensDatabase {
     const next: AppSettings = {
       readerPersona: patch.readerPersona !== undefined ? patch.readerPersona : current.readerPersona,
       pythonPath: patch.pythonPath !== undefined ? patch.pythonPath.trim() : current.pythonPath,
+      autoVerifyPythonCode:
+        patch.autoVerifyPythonCode !== undefined
+          ? Boolean(patch.autoVerifyPythonCode)
+          : current.autoVerifyPythonCode,
       shortcuts: patch.shortcuts ? resolveShortcuts(patch.shortcuts) : current.shortcuts,
       defaultSettingsTab:
         patch.defaultSettingsTab !== undefined
@@ -1836,7 +2048,11 @@ export class PaperLensDatabase {
       followUpRetentionCount:
         patch.followUpRetentionCount !== undefined
           ? normalizeFollowUpRetentionCount(patch.followUpRetentionCount)
-          : current.followUpRetentionCount
+          : current.followUpRetentionCount,
+      openAlexApiKey:
+        patch.openAlexApiKey !== undefined
+          ? patch.openAlexApiKey.trim()
+          : (current.openAlexApiKey ?? '')
     }
     this.execute(
       'INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
@@ -1845,6 +2061,10 @@ export class PaperLensDatabase {
     this.execute(
       'INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
       ['pythonPath', next.pythonPath]
+    )
+    this.execute(
+      'INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+      ['autoVerifyPythonCode', next.autoVerifyPythonCode ? 'true' : 'false']
     )
     this.execute(
       'INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
@@ -1870,6 +2090,13 @@ export class PaperLensDatabase {
       'INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
       ['followUpRetentionCount', String(next.followUpRetentionCount)]
     )
+    if (patch.openAlexApiKey !== undefined) {
+      const encKey = next.openAlexApiKey ? this.cipher.encrypt(next.openAlexApiKey) : ''
+      this.execute(
+        'INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        ['openAlexApiKeyEnc', encKey]
+      )
+    }
     if (patch.followUpRetentionCount !== undefined && next.followUpSuggestionsEnabled) {
       this.pruneAllThreadsFollowUps(next.followUpRetentionCount)
     }
@@ -1966,18 +2193,47 @@ export class PaperLensDatabase {
     return next
   }
 
-  findPaperByTranslatedSourceHash(sourceHash: string): PaperRecord | null {
+  findPaperByTranslatedSourceHash(
+    sourceHash: string,
+    location?: PaperLocationScope
+  ): PaperRecord | null {
     if (!sourceHash) return null
-    const map = this.getPluginData<Record<string, string>>('babeldoc-translate', 'sourceHashes', {})
-    const paperId = map[sourceHash]
-    if (!paperId) return null
-    return this.getPaper(paperId)
+    const map = this.getPluginData<Record<string, string | string[]>>(
+      'babeldoc-translate',
+      'sourceHashes',
+      {}
+    )
+    const raw = map[sourceHash]
+    if (!raw) return null
+    const candidateIds = Array.isArray(raw) ? raw : [raw]
+    const targetLoc = location
+      ? this.normalizePaperLocation(location.projectId, location.folderId)
+      : null
+    for (const paperId of candidateIds) {
+      const paper = this.getPaper(paperId)
+      if (!paper) continue
+      if (!targetLoc) return paper
+      const pLoc = this.normalizePaperLocation(paper.projectId, paper.folderId)
+      if (pLoc.projectId === targetLoc.projectId && pLoc.folderId === targetLoc.folderId) {
+        return paper
+      }
+    }
+    return null
   }
 
   recordTranslatedSourceHash(sourceHash: string, paperId: string): void {
     if (!sourceHash || !paperId) return
-    const map = this.getPluginData<Record<string, string>>('babeldoc-translate', 'sourceHashes', {})
-    map[sourceHash] = paperId
+    const map = this.getPluginData<Record<string, string | string[]>>(
+      'babeldoc-translate',
+      'sourceHashes',
+      {}
+    )
+    const prev = map[sourceHash]
+    const list = Array.isArray(prev) ? prev.filter(Boolean) : prev ? [prev] : []
+    if (!list.includes(paperId)) {
+      list.push(paperId)
+    }
+    map[sourceHash] = list.length === 1 ? list[0] : list
     this.setPluginData('babeldoc-translate', 'sourceHashes', map)
   }
 
@@ -2012,6 +2268,301 @@ export class PaperLensDatabase {
     }
     this.setPluginData('discovery-translate', 'config', next)
     return next
+  }
+
+  // ---- Scholar Inbox Plugin (Encrypted Session, Config, Feedback & Thread Signals) ----
+
+  getScholarInboxConfig(): ScholarInboxPluginConfig {
+    const stored = this.getPluginData<Partial<ScholarInboxPluginConfig>>(
+      'scholar-inbox',
+      'config',
+      {}
+    )
+    const mode: ScholarInboxFreshnessMode =
+      stored.alignedRankingMode === 'semantic-equal' ? 'semantic-equal' : 'freshness-boost'
+    return {
+      autoBookmarkOnImport:
+        stored.autoBookmarkOnImport !== undefined ? Boolean(stored.autoBookmarkOnImport) : true,
+      alignedRankingMode: mode
+    }
+  }
+
+  saveScholarInboxConfig(patch: Partial<ScholarInboxPluginConfig>): ScholarInboxPluginConfig {
+    const current = this.getScholarInboxConfig()
+    const next: ScholarInboxPluginConfig = {
+      autoBookmarkOnImport:
+        patch.autoBookmarkOnImport !== undefined
+          ? Boolean(patch.autoBookmarkOnImport)
+          : current.autoBookmarkOnImport,
+      alignedRankingMode:
+        patch.alignedRankingMode === 'semantic-equal' ||
+        patch.alignedRankingMode === 'freshness-boost'
+          ? patch.alignedRankingMode
+          : current.alignedRankingMode
+    }
+    this.setPluginData('scholar-inbox', 'config', next)
+    return next
+  }
+
+  getScholarInboxSession(): {
+    cookies: Array<{
+      name: string
+      value: string
+      domain?: string
+      path?: string
+      expires?: number | null
+      secure?: boolean
+      httpOnly?: boolean
+    }>
+    accountLabel: string | null
+    updatedAt: number | null
+  } {
+    const stored = this.getPluginData<{
+      cookiesEnc?: string
+      accountLabel?: string | null
+      updatedAt?: number | null
+    }>('scholar-inbox', 'session', {})
+    if (!stored.cookiesEnc) {
+      return { cookies: [], accountLabel: null, updatedAt: null }
+    }
+    try {
+      const plain = this.cipher.decrypt(stored.cookiesEnc)
+      if (!plain) return { cookies: [], accountLabel: null, updatedAt: null }
+      const parsed = JSON.parse(plain)
+      const cookies = Array.isArray(parsed)
+        ? parsed.filter(
+            (c): c is { name: string; value: string; domain?: string; path?: string } =>
+              Boolean(c && typeof c === 'object' && typeof c.name === 'string' && typeof c.value === 'string')
+          )
+        : []
+      return {
+        cookies,
+        accountLabel:
+          typeof stored.accountLabel === 'string' && stored.accountLabel.trim()
+            ? stored.accountLabel.trim()
+            : null,
+        updatedAt: typeof stored.updatedAt === 'number' ? stored.updatedAt : null
+      }
+    } catch {
+      return { cookies: [], accountLabel: null, updatedAt: null }
+    }
+  }
+
+  saveScholarInboxSession(session: {
+    cookies: Array<{
+      name: string
+      value: string
+      domain?: string
+      path?: string
+      expires?: number | null
+      secure?: boolean
+      httpOnly?: boolean
+    }>
+    accountLabel: string | null
+    updatedAt?: number
+  }): void {
+    const updatedAt = session.updatedAt ?? Date.now()
+    const cookiesEnc =
+      session.cookies.length > 0 ? this.cipher.encrypt(JSON.stringify(session.cookies)) : ''
+    this.setPluginData('scholar-inbox', 'session', {
+      cookiesEnc,
+      accountLabel: session.accountLabel,
+      updatedAt
+    })
+  }
+
+  clearScholarInboxSession(): void {
+    this.setPluginData('scholar-inbox', 'session', {
+      cookiesEnc: '',
+      accountLabel: null,
+      updatedAt: null
+    })
+  }
+
+  getScholarInboxFeedbackState(): {
+    dismissedPapers: ScholarInboxDismissedPaper[]
+    negativeByScope: Record<
+      string,
+      Array<{ dismissedKey: string; terms: Record<string, number>; createdAt: number }>
+    >
+  } {
+    const stored = this.getPluginData<{
+      dismissedPapers?: ScholarInboxDismissedPaper[]
+      negativeByScope?: Record<
+        string,
+        Array<{ dismissedKey: string; terms: Record<string, number>; createdAt: number }>
+      >
+    }>('scholar-inbox', 'feedback', {})
+    return {
+      dismissedPapers: Array.isArray(stored.dismissedPapers) ? stored.dismissedPapers : [],
+      negativeByScope:
+        stored.negativeByScope && typeof stored.negativeByScope === 'object'
+          ? stored.negativeByScope
+          : {}
+    }
+  }
+
+  saveScholarInboxFeedbackState(state: {
+    dismissedPapers: ScholarInboxDismissedPaper[]
+    negativeByScope: Record<
+      string,
+      Array<{ dismissedKey: string; terms: Record<string, number>; createdAt: number }>
+    >
+  }): void {
+    this.setPluginData('scholar-inbox', 'feedback', state)
+  }
+
+  getScholarInboxQueryCache(hashKey: string): string | null {
+    if (!hashKey) return null
+    const map = this.getPluginData<Record<string, { query: string; updatedAt: number }>>(
+      'scholar-inbox',
+      'queryCache',
+      {}
+    )
+    const hit = map[hashKey]
+    return hit && typeof hit.query === 'string' && hit.query.trim() ? hit.query : null
+  }
+
+  saveScholarInboxQueryCache(hashKey: string, query: string): void {
+    if (!hashKey || !query.trim()) return
+    const map = this.getPluginData<Record<string, { query: string; updatedAt: number }>>(
+      'scholar-inbox',
+      'queryCache',
+      {}
+    )
+    map[hashKey] = { query: query.trim(), updatedAt: Date.now() }
+    // Keep at most 24 cached entries
+    const entries = Object.entries(map)
+    if (entries.length > 24) {
+      entries.sort((a, b) => (b[1]?.updatedAt ?? 0) - (a[1]?.updatedAt ?? 0))
+      const trimmed: Record<string, { query: string; updatedAt: number }> = {}
+      for (const [k, v] of entries.slice(0, 24)) {
+        trimmed[k] = v
+      }
+      this.setPluginData('scholar-inbox', 'queryCache', trimmed)
+      return
+    }
+    this.setPluginData('scholar-inbox', 'queryCache', map)
+  }
+
+  getScholarInboxSeedMetadata(paperId: string): {
+    scholarInboxId: string | null
+    officialTitle: string
+    officialAbstract: string
+    authors: string[]
+    arxivId: string | null
+    updatedAt: number
+  } | null {
+    if (!paperId) return null
+    const map = this.getPluginData<
+      Record<
+        string,
+        {
+          scholarInboxId: string | null
+          officialTitle: string
+          officialAbstract: string
+          authors: string[]
+          arxivId: string | null
+          updatedAt: number
+        }
+      >
+    >('scholar-inbox', 'seedMetadataCache', {})
+    const hit = map[paperId]
+    if (!hit || typeof hit.officialTitle !== 'string') return null
+    return hit
+  }
+
+  listScholarInboxSeedMetadataMap(): Record<
+    string,
+    {
+      scholarInboxId: string | null
+      officialTitle: string
+      officialAbstract: string
+      authors: string[]
+      arxivId: string | null
+      updatedAt: number
+    }
+  > {
+    return this.getPluginData('scholar-inbox', 'seedMetadataCache', {})
+  }
+
+  saveScholarInboxSeedMetadata(
+    paperId: string,
+    meta: {
+      scholarInboxId: string | null
+      officialTitle: string
+      officialAbstract: string
+      authors: string[]
+      arxivId: string | null
+      updatedAt?: number
+    }
+  ): void {
+    if (!paperId || !meta.officialTitle.trim()) return
+    const map = this.getPluginData<
+      Record<
+        string,
+        {
+          scholarInboxId: string | null
+          officialTitle: string
+          officialAbstract: string
+          authors: string[]
+          arxivId: string | null
+          updatedAt: number
+        }
+      >
+    >('scholar-inbox', 'seedMetadataCache', {})
+    map[paperId] = {
+      scholarInboxId: meta.scholarInboxId ?? null,
+      officialTitle: meta.officialTitle.trim(),
+      officialAbstract: meta.officialAbstract.trim(),
+      authors: Array.isArray(meta.authors) ? meta.authors : [],
+      arxivId: meta.arxivId ?? null,
+      updatedAt: meta.updatedAt ?? Date.now()
+    }
+    const entries = Object.entries(map)
+    if (entries.length > 120) {
+      entries.sort((a, b) => (b[1]?.updatedAt ?? 0) - (a[1]?.updatedAt ?? 0))
+      const trimmed: typeof map = {}
+      for (const [k, v] of entries.slice(0, 120)) {
+        trimmed[k] = v
+      }
+      this.setPluginData('scholar-inbox', 'seedMetadataCache', trimmed)
+      return
+    }
+    this.setPluginData('scholar-inbox', 'seedMetadataCache', map)
+  }
+
+  listPaperThreadSignals(
+    paperIds: string[]
+  ): Map<string, { threadCount: number; excerpts: string[] }> {
+    const out = new Map<string, { threadCount: number; excerpts: string[] }>()
+    if (paperIds.length === 0) return out
+    const placeholders = paperIds.map(() => '?').join(',')
+    const rows = this.queryAll<{
+      paper_id: string
+      title: string
+      selected_text: string
+    }>(
+      `SELECT paper_id, title, selected_text FROM threads WHERE paper_id IN (${placeholders}) ORDER BY updated_at DESC`,
+      paperIds
+    )
+    for (const row of rows) {
+      let bucket = out.get(row.paper_id)
+      if (!bucket) {
+        bucket = { threadCount: 0, excerpts: [] }
+        out.set(row.paper_id, bucket)
+      }
+      bucket.threadCount += 1
+      if (bucket.excerpts.length < 12) {
+        const snippet = [row.title, row.selected_text]
+          .map((s) => (typeof s === 'string' ? s.trim() : ''))
+          .filter(Boolean)
+          .join(' ')
+          .slice(0, 360)
+        if (snippet) bucket.excerpts.push(snippet)
+      }
+    }
+    return out
   }
 
   // ---- Storage Cleanup Helpers ----
@@ -2295,4 +2846,33 @@ function normalizeSettingsTab(raw?: string): SettingsTabId {
     return raw as SettingsTabId
   }
   return 'models'
+}
+
+export function normalizePaperTitleKey(title: string): string {
+  return title
+    .trim()
+    .replace(/\.pdf$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+}
+
+export function disambiguatePaperTitle(
+  title: string,
+  occupiedTitleKeys: ReadonlySet<string>
+): string {
+  const trimmed = title.trim()
+  const hasPdfExt = /\.pdf$/i.test(trimmed)
+  const base = hasPdfExt ? trimmed.slice(0, -4).trimEnd() : trimmed
+  const ext = hasPdfExt ? trimmed.slice(-4) : ''
+
+  let suffix = 1
+  while (suffix < 10000) {
+    const candidate = `${base} (${suffix})${ext}`
+    if (!occupiedTitleKeys.has(normalizePaperTitleKey(candidate))) {
+      return candidate
+    }
+    suffix++
+  }
+  return `${base} (${Date.now()})${ext}`
 }

@@ -264,7 +264,7 @@ app.whenReady().then(async () => {
 
   const importer = new PaperImporter(db, dataRoot)
   const traceLogger = new PromptTraceLogger(path.join(dataRoot, 'logs', 'prompt-trace.jsonl'))
-  const orchestrator = new BreakdownOrchestrator(db, importer, traceLogger)
+  const orchestrator = new BreakdownOrchestrator(db, importer, traceLogger, dataRoot)
   const extensionsDir = app.isPackaged
     ? path.join(dataRoot, 'extensions')
     : path.join(workspaceRoot, 'extensions')

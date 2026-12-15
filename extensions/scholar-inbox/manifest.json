@@ -1,0 +1,7 @@
+{
+  "id": "scholar-inbox",
+  "name": "Scholar Inbox 每日论文推荐",
+  "version": "1.0.0",
+  "description": "联网接入 Scholar Inbox：在「发现论文」中浏览每日个性化推荐、贴合近读推荐、热门趋势、我的书签与合集，支持关键词/语义检索、双向收藏与一键入库",
+  "permissions": ["network:scholar-inbox", "discovery:write", "storage:local"]
+}

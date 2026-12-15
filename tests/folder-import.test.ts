@@ -116,4 +116,28 @@ describe('folder & mixed-path PDF import', () => {
 
     db.close()
   })
+
+  it('allows importing identical PDFs into separate subfolders in preserve-hierarchy mode while blocking same-subfolder duplicates', async () => {
+    const dataRoot = makeTempDir('paperlens-data-cross-')
+    const srcRoot = makeTempDir('paperlens-src-cross-')
+    writeFakePdf(path.join(srcRoot, 'DirA', 'shared.pdf'), 'identical-pdf-content')
+    writeFakePdf(path.join(srcRoot, 'DirA', 'shared-copy.pdf'), 'identical-pdf-content')
+    writeFakePdf(path.join(srcRoot, 'DirB', 'shared.pdf'), 'identical-pdf-content')
+
+    const db = new PaperLensDatabase(path.join(dataRoot, 'test.db'))
+    await db.init()
+    const importer = new PaperImporter(db, dataRoot)
+    const proj = db.saveProject({ name: 'Cross Folder', color: '#007AFF' })
+
+    const res = importer.importLocalPaths([srcRoot], {
+      projectId: proj.id,
+      folderId: null,
+      mode: 'preserve-hierarchy'
+    })
+
+    expect(res.scannedPdfCount).toBe(3)
+    expect(res.imported).toHaveLength(2) // DirA/shared.pdf + DirB/shared.pdf
+    expect(res.duplicates).toHaveLength(1) // DirA/shared-copy.pdf blocked in DirA
+    db.close()
+  })
 })

@@ -59,8 +59,9 @@ describe('pdf-export service', () => {
     await db.init()
     const importer = new PaperImporter(db, dataRoot)
 
+    const projB = db.saveProject({ name: 'Project B', color: '#007AFF' })
     const p1 = importer.importLocalPdfBuffer('Attention.pdf', makeFakePdfBytes('p1'))
-    const p2 = importer.importLocalPdfBuffer('Attention.pdf', makeFakePdfBytes('p2'))
+    const p2 = importer.importLocalPdfBuffer('Attention.pdf', makeFakePdfBytes('p2'), projB.id, null)
 
     // Single export
     const singleDest = path.join(outDir, 'custom', 'MyAttention.pdf')

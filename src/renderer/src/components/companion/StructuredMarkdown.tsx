@@ -20,7 +20,7 @@ import {
   X,
   XCircle
 } from 'lucide-react'
-import type { PythonRunResult } from '@shared/types'
+import type { PythonRunResult, PythonVerifyProgressEvent } from '@shared/types'
 import { normalizeMathDelimiters, splitStructuredMarkdown } from '@shared/markdown-utils'
 import {
   computeSelectionPopoverPosition,
@@ -74,6 +74,9 @@ interface StructuredMarkdownProps {
   structured?: boolean
   streaming?: boolean
   showFollowUps?: boolean
+  messageId?: string
+  threadId?: string
+  pythonVerifyStatus?: PythonVerifyProgressEvent | null
   onClickFollowUp?: (question: string) => void
   onQuoteExcerpt?: (excerpt: string) => void
   onSendPythonResult?: (code: string, result: PythonRunResult) => void
@@ -163,6 +166,9 @@ let skipPythonConfirmInSession = false
 
 interface MarkdownCodeContextValue {
   streaming?: boolean
+  messageId?: string
+  threadId?: string
+  pythonVerifyStatus?: PythonVerifyProgressEvent | null
   onSendPythonResult?: (code: string, result: PythonRunResult) => void
 }
 
@@ -171,13 +177,17 @@ const MarkdownCodeContext = createContext<MarkdownCodeContextValue>({})
 const CodePreBlock: React.FC<{
   children?: React.ReactNode
   streaming?: boolean
+  messageId?: string
+  threadId?: string
+  pythonVerifyStatus?: PythonVerifyProgressEvent | null
   onSendPythonResult?: (code: string, result: PythonRunResult) => void
-}> = ({ children, streaming, onSendPythonResult }) => {
+}> = ({ children, streaming, messageId, threadId, pythonVerifyStatus, onSendPythonResult }) => {
   const [copied, setCopied] = useState(false)
   const [running, setRunning] = useState(false)
   const [confirmRunOpen, setConfirmRunOpen] = useState(false)
   const [skipConfirmDraft, setSkipConfirmDraft] = useState(false)
   const [runResult, setRunResult] = useState<PythonRunResult | null>(null)
+  const [repairedRounds, setRepairedRounds] = useState(0)
   const [zoomedImage, setZoomedImage] = useState<string | null>(null)
 
   useEffect(() => {
@@ -239,9 +249,21 @@ const CodePreBlock: React.FC<{
     setConfirmRunOpen(false)
     setRunning(true)
     setRunResult(null)
+    setRepairedRounds(0)
     try {
-      const res = await window.api.python.run(rawCode)
-      setRunResult(res)
+      if (typeof window.api.python.verifyAndHeal === 'function') {
+        const res = await window.api.python.verifyAndHeal({
+          code: rawCode,
+          messageId: messageId ?? null,
+          threadId: threadId ?? null,
+          maxRepairRounds: 3
+        })
+        setRepairedRounds(res.repaired ? res.repairRounds : 0)
+        setRunResult(res.runResult)
+      } else {
+        const res = await window.api.python.run(rawCode)
+        setRunResult(res)
+      }
     } catch (err) {
       setRunResult({
         ok: false,
@@ -255,8 +277,24 @@ const CodePreBlock: React.FC<{
     }
   }
 
+  const effectiveVerifyStatus = isPython && !streaming ? pythonVerifyStatus : null
+  const isAutoVerifying =
+    effectiveVerifyStatus?.phase === 'compiling' ||
+    effectiveVerifyStatus?.phase === 'running' ||
+    effectiveVerifyStatus?.phase === 'repairing'
+  const displayedResult = runResult ?? effectiveVerifyStatus?.runResult ?? null
+  const displayedRepairedRounds =
+    repairedRounds || (effectiveVerifyStatus?.repaired ? effectiveVerifyStatus.round : 0)
+  const busyRunning = running || isAutoVerifying
+  const busyButtonLabel =
+    effectiveVerifyStatus?.phase === 'repairing'
+      ? `自动修复中 (${effectiveVerifyStatus.round}/${effectiveVerifyStatus.maxRounds})...`
+      : effectiveVerifyStatus?.phase === 'compiling'
+        ? '编译校验中...'
+        : '验算中...'
+
   const handleRequestRunPython = () => {
-    if (running || !rawCode.trim()) return
+    if (busyRunning || !rawCode.trim()) return
     if (skipPythonConfirmInSession) {
       void executeRunPython()
       return
@@ -267,26 +305,42 @@ const CodePreBlock: React.FC<{
 
   return (
     <div className="my-3 overflow-hidden rounded-2xl border border-apple-separator bg-apple-content">
-      <div className="flex items-center justify-between border-b border-apple-separator bg-apple-fill-tertiary/55 px-3.5 py-1.5 text-[11px]">
-        <span className="font-mono font-medium uppercase text-apple-label-secondary">
-          {lang || (isPython ? 'python' : 'code')}
-        </span>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-apple-separator bg-apple-fill-tertiary/55 px-3.5 py-1.5 text-[11px]">
+        <div className="flex items-center gap-2">
+          <span className="font-mono font-medium uppercase text-apple-label-secondary">
+            {lang || (isPython ? 'python' : 'code')}
+          </span>
+          {effectiveVerifyStatus?.phase === 'verified' && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-apple-success-soft px-2 py-0.5 text-[10.5px] font-medium text-apple-success">
+              <CheckCircle2 className="h-3 w-3" />
+              {displayedRepairedRounds > 0
+                ? `已自动修复 ${displayedRepairedRounds} 轮并通过编译验算`
+                : '已通过本机编译验算'}
+            </span>
+          )}
+          {isAutoVerifying && effectiveVerifyStatus?.detail && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-apple-accent-soft px-2 py-0.5 text-[10.5px] font-medium text-apple-accent-text">
+              <Loader2 className="h-3 w-3 animate-spin" />
+              {effectiveVerifyStatus.detail}
+            </span>
+          )}
+        </div>
         <div className="flex items-center gap-1.5">
           {isPython && !streaming && (
             <button
               type="button"
               onMouseDown={(e) => e.stopPropagation()}
               onClick={handleRequestRunPython}
-              disabled={running}
+              disabled={busyRunning}
               className="flex h-6 items-center gap-1 rounded-full bg-apple-success-fill px-2.5 text-[11px] font-medium text-white shadow-sm transition hover:opacity-90 disabled:opacity-50"
-              title="使用本机配置好的 Python (PyTorch) 环境运行此代码块"
+              title="使用本机配置好的 Python (PyTorch) 环境编译并运行此代码块（报错将自动修复重试）"
             >
-              {running ? (
+              {busyRunning ? (
                 <Loader2 className="h-3 w-3 animate-spin" />
               ) : (
                 <Play className="h-3 w-3 fill-current" />
               )}
-              {running ? '验算中...' : '本地 PyTorch 验算'}
+              {busyRunning ? busyButtonLabel : '本地 PyTorch 验算'}
             </button>
           )}
           <button
@@ -371,56 +425,58 @@ const CodePreBlock: React.FC<{
           document.body
         )}
 
-      {runResult && (
+      {displayedResult && (
         <div
           className={`border-t border-apple-separator px-3 py-2.5 text-[12px] ${
-            runResult.ok ? 'bg-apple-success-soft text-apple-primary' : 'bg-apple-danger-soft text-apple-primary'
+            displayedResult.ok ? 'bg-apple-success-soft text-apple-primary' : 'bg-apple-danger-soft text-apple-primary'
           }`}
         >
           <div className="mb-1.5 flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 font-medium">
-              {runResult.ok ? (
+              {displayedResult.ok ? (
                 <CheckCircle2 className="h-3.5 w-3.5 text-apple-success" />
               ) : (
                 <XCircle className="h-3.5 w-3.5 text-apple-danger" />
               )}
               <span className="tabular-nums">
-                {runResult.ok
-                  ? `验算通过 (${runResult.durationMs}ms)`
-                  : `运行出错 (exit ${runResult.exitCode ?? '?'})`}
+                {displayedResult.ok
+                  ? displayedRepairedRounds > 0
+                    ? `自动修复 ${displayedRepairedRounds} 轮后验算通过 (${displayedResult.durationMs}ms)`
+                    : `验算通过 (${displayedResult.durationMs}ms)`
+                  : `运行出错 (exit ${displayedResult.exitCode ?? '?'})`}
               </span>
             </div>
 
             {onSendPythonResult && (
               <button
                 type="button"
-                onClick={() => onSendPythonResult(rawCode, runResult)}
+                onClick={() => onSendPythonResult(rawCode, displayedResult)}
                 className="apple-btn-secondary flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-apple-accent-text"
               >
                 <Send className="h-3 w-3" />
-                {runResult.ok ? '把验算结果发给 AI 分析' : '把报错发给 AI 修正'}
+                {displayedResult.ok ? '把验算结果发给 AI 分析' : '把报错发给 AI 修正'}
               </button>
             )}
           </div>
 
-          {runResult.stdout && (
+          {displayedResult.stdout && (
             <pre className="!my-1 max-h-48 overflow-auto rounded-lg border border-apple-separator bg-apple-content p-2 font-mono text-[11px] leading-relaxed text-apple-primary">
-              {runResult.stdout}
+              {displayedResult.stdout}
             </pre>
           )}
-          {runResult.stderr && (
+          {displayedResult.stderr && (
             <pre className="!my-1 max-h-48 overflow-auto rounded-lg border border-apple-danger/30 bg-apple-content p-2 font-mono text-[11px] leading-relaxed text-apple-danger">
-              {runResult.stderr}
+              {displayedResult.stderr}
             </pre>
           )}
-          {runResult.images && runResult.images.length > 0 && (
+          {displayedResult.images && displayedResult.images.length > 0 && (
             <div className="my-2 space-y-2">
               <div
                 className={`grid gap-2 ${
-                  runResult.images.length > 1 ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1'
+                  displayedResult.images.length > 1 ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1'
                 }`}
               >
-                {runResult.images.map((src, idx) => (
+                {displayedResult.images.map((src, idx) => (
                   <button
                     key={idx}
                     type="button"
@@ -441,9 +497,9 @@ const CodePreBlock: React.FC<{
               </div>
             </div>
           )}
-          {!runResult.stdout &&
-            !runResult.stderr &&
-            (!runResult.images || runResult.images.length === 0) && (
+          {!displayedResult.stdout &&
+            !displayedResult.stderr &&
+            (!displayedResult.images || displayedResult.images.length === 0) && (
             <div className="text-[11px] text-apple-label-secondary">
               （脚本正常结束，无控制台打印输出）
             </div>
@@ -484,9 +540,16 @@ const CodePreBlock: React.FC<{
 }
 
 const MarkdownPreBlock: React.FC<{ children?: React.ReactNode }> = ({ children }) => {
-  const { streaming, onSendPythonResult } = useContext(MarkdownCodeContext)
+  const { streaming, messageId, threadId, pythonVerifyStatus, onSendPythonResult } =
+    useContext(MarkdownCodeContext)
   return (
-    <CodePreBlock streaming={streaming} onSendPythonResult={onSendPythonResult}>
+    <CodePreBlock
+      streaming={streaming}
+      messageId={messageId}
+      threadId={threadId}
+      pythonVerifyStatus={pythonVerifyStatus}
+      onSendPythonResult={onSendPythonResult}
+    >
       {children}
     </CodePreBlock>
   )
@@ -507,15 +570,18 @@ const MARKDOWN_COMPONENTS = {
 const MarkdownBody: React.FC<{
   text: string
   streaming?: boolean
+  messageId?: string
+  threadId?: string
+  pythonVerifyStatus?: PythonVerifyProgressEvent | null
   onSendPythonResult?: (code: string, result: PythonRunResult) => void
-}> = React.memo(({ text, streaming, onSendPythonResult }) => {
+}> = React.memo(({ text, streaming, messageId, threadId, pythonVerifyStatus, onSendPythonResult }) => {
   const normalized = useMemo(
     () => normalizeMathDelimiters(text, { streaming, fixCjkBoldFlanking: true }),
     [text, streaming]
   )
   const codeCtxValue = useMemo(
-    () => ({ streaming, onSendPythonResult }),
-    [streaming, onSendPythonResult]
+    () => ({ streaming, messageId, threadId, pythonVerifyStatus, onSendPythonResult }),
+    [streaming, messageId, threadId, pythonVerifyStatus, onSendPythonResult]
   )
   return (
     <div className="paperlens-md">
@@ -538,6 +604,9 @@ export const StructuredMarkdown: React.FC<StructuredMarkdownProps> = ({
   structured = true,
   streaming = false,
   showFollowUps = true,
+  messageId,
+  threadId,
+  pythonVerifyStatus,
   onClickFollowUp,
   onQuoteExcerpt,
   onSendPythonResult
@@ -671,6 +740,9 @@ export const StructuredMarkdown: React.FC<StructuredMarkdownProps> = ({
             <MarkdownBody
               text={parsed.intro}
               streaming={streaming}
+              messageId={messageId}
+              threadId={threadId}
+              pythonVerifyStatus={pythonVerifyStatus}
               onSendPythonResult={onSendPythonResult}
             />
           )}
@@ -698,6 +770,9 @@ export const StructuredMarkdown: React.FC<StructuredMarkdownProps> = ({
                       <MarkdownBody
                         text={sec.body}
                         streaming={streaming}
+                        messageId={messageId}
+                        threadId={threadId}
+                        pythonVerifyStatus={pythonVerifyStatus}
                         onSendPythonResult={onSendPythonResult}
                       />
                     </div>
@@ -711,6 +786,9 @@ export const StructuredMarkdown: React.FC<StructuredMarkdownProps> = ({
         <MarkdownBody
           text={parsed.body}
           streaming={streaming}
+          messageId={messageId}
+          threadId={threadId}
+          pythonVerifyStatus={pythonVerifyStatus}
           onSendPythonResult={onSendPythonResult}
         />
       )}

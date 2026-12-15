@@ -10,6 +10,7 @@ import type {
 import type { PaperLensDatabase } from '../db/database'
 import {
   ArxivRateLimitError,
+  buildArxivExactTitleUrl,
   buildArxivSearchUrl,
   fetchArxivWithRetry
 } from './arxiv-http'
@@ -57,12 +58,25 @@ export interface OpenAlexWork {
   referenced_works?: string[]
 }
 
-async function fetchWithTimeout(url: string, timeoutMs = REQUEST_TIMEOUT_MS): Promise<Response> {
+export class OpenAlexBudgetError extends Error {
+  readonly status = 429
+
+  constructor(message = 'OpenAlex 当前共享 IP 免费额度已用尽') {
+    super(message)
+    this.name = 'OpenAlexBudgetError'
+  }
+}
+
+async function fetchWithTimeout(
+  url: string,
+  timeoutMs = REQUEST_TIMEOUT_MS,
+  extraHeaders?: Record<string, string>
+): Promise<Response> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
     return await fetch(url, {
-      headers: { 'User-Agent': USER_AGENT },
+      headers: { 'User-Agent': USER_AGENT, ...(extraHeaders ?? {}) },
       signal: controller.signal
     })
   } finally {
@@ -263,7 +277,8 @@ export function mergeAndRankDiscoveryResults(
   arxivItems: DiscoveryPaperItem[],
   sort: DiscoverySort,
   onlyOpenPdf: boolean,
-  localPapers: PaperRecord[]
+  localPapers: PaperRecord[],
+  query?: string
 ): DiscoveryPaperItem[] {
   const localByArxiv = new Map<string, string>()
   const localByDoi = new Map<string, string>()
@@ -359,12 +374,130 @@ export function mergeAndRankDiscoveryResults(
     filtered.sort((a, b) => (b.year ?? 0) - (a.year ?? 0) || (b.citationCount ?? 0) - (a.citationCount ?? 0))
   } else if (sort === 'citations') {
     filtered.sort((a, b) => (b.citationCount ?? -1) - (a.citationCount ?? -1) || (b.year ?? 0) - (a.year ?? 0))
+  } else if (query && query.trim().length >= 3) {
+    // Local relevance re-ranking: strongly boost exact title matches, then title + author + abstract coverage
+    const trimmedQ = query.trim()
+    const qTokens = trimmedQ
+      .toLowerCase()
+      .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter((t) => t.length >= 2)
+
+    const scoreItem = (item: DiscoveryPaperItem): number => {
+      const titleScore = scoreTitleMatch(trimmedQ, item.title)
+      if (titleScore >= 0.85) return 10 + titleScore
+      const authorText = item.authors.join(' ').toLowerCase()
+      const absText = item.abstract.toLowerCase()
+      let authorHits = 0
+      let absHits = 0
+      for (const tok of qTokens) {
+        if (authorText.includes(tok)) authorHits += 1
+        if (absText.includes(tok)) absHits += 1
+      }
+      const denom = Math.max(1, qTokens.length)
+      return titleScore * 3 + (authorHits / denom) * 1.4 + (absHits / denom) * 0.6
+    }
+
+    const indexed = filtered.map((item, idx) => ({
+      item,
+      idx,
+      relScore: scoreItem(item)
+    }))
+    indexed.sort((a, b) => {
+      if (Math.abs(b.relScore - a.relScore) > 0.15) return b.relScore - a.relScore
+      return a.idx - b.idx
+    })
+    return indexed.map((x) => x.item)
   }
 
   return filtered
 }
 
-async function searchOpenAlex(query: string, sort: DiscoverySort, limit = 18): Promise<DiscoveryPaperItem[]> {
+interface CrossrefWorkItem {
+  DOI?: string
+  title?: string[]
+  author?: Array<{ given?: string; family?: string; name?: string }>
+  published?: { 'date-parts'?: number[][] }
+  issued?: { 'date-parts'?: number[][] }
+  'container-title'?: string[]
+  'is-referenced-by-count'?: number
+  abstract?: string
+  URL?: string
+  link?: Array<{ URL?: string; 'content-type'?: string }>
+}
+
+export function parseCrossrefWork(work: CrossrefWorkItem): DiscoveryPaperItem | null {
+  const rawTitle = Array.isArray(work.title) ? work.title[0] : ''
+  const title = rawTitle ? rawTitle.replace(/\s+/g, ' ').trim() : ''
+  if (!title) return null
+
+  const doi = normalizeDoiString(work.DOI)
+  const arxivId = extractArxivIdFromUrlOrString(doi) ?? extractArxivIdFromUrlOrString(work.URL)
+  const authors = (work.author ?? [])
+    .map((a) => {
+      if (a.name?.trim()) return a.name.trim()
+      return [a.given?.trim(), a.family?.trim()].filter(Boolean).join(' ')
+    })
+    .filter(Boolean)
+
+  const year =
+    work.published?.['date-parts']?.[0]?.[0] ?? work.issued?.['date-parts']?.[0]?.[0] ?? null
+  const venue = work['container-title']?.[0]?.trim() || (arxivId ? 'arXiv' : null)
+  const citationCount =
+    typeof work['is-referenced-by-count'] === 'number' ? work['is-referenced-by-count'] : null
+  const abstract = work.abstract
+    ? work.abstract.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+    : ''
+
+  let pdfUrl =
+    work.link?.find((l) => l['content-type'] === 'application/pdf' && l.URL)?.URL ?? null
+  if (!pdfUrl && arxivId) {
+    pdfUrl = `https://arxiv.org/pdf/${arxivId}.pdf`
+  }
+  const landingUrl =
+    work.URL || (doi ? `https://doi.org/${doi}` : arxivId ? `https://arxiv.org/abs/${arxivId}` : null)
+
+  const key = arxivId
+    ? `arxiv:${normalizeSourceId('arxiv', arxivId)}`
+    : doi
+      ? `doi:${normalizeSourceId('doi', doi)}`
+      : `title:${normalizeTitleKey(title)}`
+
+  return {
+    key,
+    title,
+    authors,
+    year: typeof year === 'number' && year >= 1900 && year <= 2100 ? year : null,
+    venue,
+    citationCount,
+    abstract,
+    arxivId,
+    doi,
+    pdfUrl,
+    landingUrl,
+    sources: arxivId ? ['crossref', 'arxiv'] : ['crossref']
+  }
+}
+
+async function searchCrossref(query: string, limit = 12): Promise<DiscoveryPaperItem[]> {
+  const url = `https://api.crossref.org/works?query=${encodeURIComponent(query)}&rows=${limit}`
+  const res = await fetchWithTimeout(url, 10000)
+  if (!res.ok) {
+    throw new Error(`Crossref 请求失败 (${res.status})`)
+  }
+  const json = (await res.json()) as { message?: { items?: CrossrefWorkItem[] } }
+  return (json.message?.items ?? [])
+    .map(parseCrossrefWork)
+    .filter((item): item is DiscoveryPaperItem => Boolean(item))
+}
+
+async function searchOpenAlex(
+  query: string,
+  sort: DiscoverySort,
+  limit = 18,
+  apiKey?: string
+): Promise<DiscoveryPaperItem[]> {
   const selectFields = [
     'id',
     'doi',
@@ -387,7 +520,11 @@ async function searchOpenAlex(query: string, sort: DiscoverySort, limit = 18): P
         ? '&sort=publication_year:desc'
         : ''
   const url = `https://api.openalex.org/works?search=${encodeURIComponent(query)}&per-page=${limit}&select=${selectFields}${sortParam}`
-  const res = await fetchWithTimeout(url)
+  const headers = apiKey?.trim() ? { Authorization: `Bearer ${apiKey.trim()}` } : undefined
+  const res = await fetchWithTimeout(url, REQUEST_TIMEOUT_MS, headers)
+  if (res.status === 429) {
+    throw new OpenAlexBudgetError()
+  }
   if (!res.ok) {
     throw new Error(`OpenAlex 请求失败 (${res.status})`)
   }
@@ -401,7 +538,27 @@ async function searchArxiv(query: string, sort: DiscoverySort, limit = 15): Prom
   const url = buildArxivSearchUrl(query, sort, limit)
   const res = await fetchArxivWithRetry(url)
   const xml = await res.text()
-  return parseArxivFeedXml(xml)
+  const primary = parseArxivFeedXml(xml)
+
+  // If the query looks like a multi-word title (e.g. "Attention Is All You Need") and no exact
+  // title match appeared in the primary broad search, prepend a targeted exact-title phrase query.
+  const wordCount = query.trim().split(/\s+/).filter(Boolean).length
+  const parsedId = parsePaperIdentifier(query.trim())
+  const hasExactHit = primary.some((item) => scoreTitleMatch(query, item.title) >= 0.85)
+  if (!parsedId && wordCount >= 2 && wordCount <= 12 && !hasExactHit) {
+    try {
+      const exactUrl = buildArxivExactTitleUrl(query, 5)
+      const exactRes = await fetchArxivWithRetry(exactUrl, { maxRetries: 0, timeoutMs: 8000 })
+      const exactXml = await exactRes.text()
+      const exactItems = parseArxivFeedXml(exactXml)
+      if (exactItems.length > 0) {
+        return [...exactItems, ...primary]
+      }
+    } catch {
+      // Non-fatal: keep primary arXiv results
+    }
+  }
+  return primary
 }
 
 export async function searchAcademicPapers(
@@ -413,17 +570,47 @@ export async function searchAcademicPapers(
     return { items: [], warnings: [] }
   }
 
+  const openAlexApiKey = db.getAppSettings().openAlexApiKey?.trim() || ''
+
   const [oaSettled, axSettled] = await Promise.allSettled([
-    searchOpenAlex(query, input.sort, 18),
+    searchOpenAlex(query, input.sort, 18, openAlexApiKey),
     searchArxiv(query, input.sort, 15)
   ])
 
   const warnings: string[] = []
-  const oaItems = oaSettled.status === 'fulfilled' ? oaSettled.value : []
+  let oaItems = oaSettled.status === 'fulfilled' ? oaSettled.value : []
   const axItems = axSettled.status === 'fulfilled' ? axSettled.value : []
+  let crossrefFallbackSucceeded = false
 
   if (oaSettled.status === 'rejected') {
-    warnings.push('OpenAlex 暂不可用，当前仅显示 arXiv 检索结果')
+    // Conditional Crossref fallback: only trigger when arXiv yielded < 5 items or user sorted by citations
+    const shouldTryCrossref = axItems.length < 5 || input.sort === 'citations'
+    if (shouldTryCrossref) {
+      try {
+        const crossrefItems = await searchCrossref(query, 12)
+        if (crossrefItems.length > 0) {
+          oaItems = crossrefItems
+          crossrefFallbackSucceeded = true
+        }
+      } catch {
+        // Crossref fallback also unavailable
+      }
+    }
+
+    const isBudget429 = oaSettled.reason instanceof OpenAlexBudgetError
+    if (isBudget429) {
+      warnings.push(
+        crossrefFallbackSucceeded
+          ? 'OpenAlex 当前共享 IP 免费额度已用尽，已自动切换 arXiv + Crossref 检索（可在「设置 → 通用」填写个人免费 OpenAlex API Key）'
+          : 'OpenAlex 当前共享 IP 免费额度已用尽，当前仅显示 arXiv 检索结果（可在「设置 → 通用」填写个人免费 OpenAlex API Key）'
+      )
+    } else {
+      warnings.push(
+        crossrefFallbackSucceeded
+          ? 'OpenAlex 暂不可用，已自动切换 arXiv + Crossref 检索结果'
+          : 'OpenAlex 暂不可用，当前仅显示 arXiv 检索结果'
+      )
+    }
   }
   if (axSettled.status === 'rejected') {
     const reason = axSettled.reason
@@ -436,7 +623,11 @@ export async function searchAcademicPapers(
         : 'arXiv 暂不可用，当前仅显示 OpenAlex 检索结果'
     )
   }
-  if (oaSettled.status === 'rejected' && axSettled.status === 'rejected') {
+  if (
+    oaSettled.status === 'rejected' &&
+    axSettled.status === 'rejected' &&
+    !crossrefFallbackSucceeded
+  ) {
     throw new Error('学术检索引擎暂时无法连接，请检查网络或代理设置后重试')
   }
 
@@ -446,15 +637,22 @@ export async function searchAcademicPapers(
     axItems,
     input.sort,
     Boolean(input.onlyOpenPdf),
-    localPapers
+    localPapers,
+    query
   )
 
   return { items, warnings }
 }
 
+function buildOpenAlexAuthHeaders(apiKey?: string): Record<string, string> | undefined {
+  const clean = apiKey?.trim()
+  return clean ? { Authorization: `Bearer ${clean}` } : undefined
+}
+
 async function fetchOpenAlexCitedBy(
   workIdUrl: string | undefined,
-  limit = 10
+  limit = 10,
+  apiKey?: string
 ): Promise<DiscoveryPaperItem[]> {
   if (!workIdUrl) return []
   const shortId = workIdUrl.split('/').pop()?.trim() ?? ''
@@ -478,7 +676,7 @@ async function fetchOpenAlexCitedBy(
 
   const url = `https://api.openalex.org/works?filter=cites:${encodeURIComponent(shortId)}&sort=cited_by_count:desc&per-page=${limit}&select=${selectFields}`
   try {
-    const res = await fetchWithTimeout(url)
+    const res = await fetchWithTimeout(url, REQUEST_TIMEOUT_MS, buildOpenAlexAuthHeaders(apiKey))
     if (!res.ok) return []
     const json = (await res.json()) as { results?: OpenAlexWork[] }
     return (json.results ?? [])
@@ -489,7 +687,10 @@ async function fetchOpenAlexCitedBy(
   }
 }
 
-async function fetchOpenAlexWorksByIds(workUrls: string[]): Promise<DiscoveryPaperItem[]> {
+async function fetchOpenAlexWorksByIds(
+  workUrls: string[],
+  apiKey?: string
+): Promise<DiscoveryPaperItem[]> {
   const shortIds = workUrls
     .map((u) => u.split('/').pop()?.trim() ?? '')
     .filter((id) => /^W\d+$/i.test(id))
@@ -513,7 +714,7 @@ async function fetchOpenAlexWorksByIds(workUrls: string[]): Promise<DiscoveryPap
   ].join(',')
 
   const url = `https://api.openalex.org/works?filter=openalex:${encodeURIComponent(shortIds.join('|'))}&per-page=${shortIds.length}&select=${selectFields}`
-  const res = await fetchWithTimeout(url)
+  const res = await fetchWithTimeout(url, REQUEST_TIMEOUT_MS, buildOpenAlexAuthHeaders(apiKey))
   if (!res.ok) return []
   const json = (await res.json()) as { results?: OpenAlexWork[] }
   return (json.results ?? [])
@@ -808,10 +1009,12 @@ function scoreTitleMatch(query: string, candidateTitle: string): number {
   return baseScore
 }
 
-async function lookupOpenAlexByDoi(doi: string): Promise<OpenAlexWork | null> {
+async function lookupOpenAlexByDoi(doi: string, apiKey?: string): Promise<OpenAlexWork | null> {
   try {
     const res = await fetchWithTimeout(
-      `https://api.openalex.org/works/https://doi.org/${encodeURIComponent(doi)}`
+      `https://api.openalex.org/works/https://doi.org/${encodeURIComponent(doi)}`,
+      REQUEST_TIMEOUT_MS,
+      buildOpenAlexAuthHeaders(apiKey)
     )
     if (res.ok) {
       return (await res.json()) as OpenAlexWork
@@ -822,7 +1025,7 @@ async function lookupOpenAlexByDoi(doi: string): Promise<OpenAlexWork | null> {
   return null
 }
 
-async function lookupOpenAlexByTitle(title: string): Promise<OpenAlexWork | null> {
+async function lookupOpenAlexByTitle(title: string, apiKey?: string): Promise<OpenAlexWork | null> {
   const sanitizedFilter = title.replace(/[,:|]/g, ' ').replace(/\s+/g, ' ').trim()
   if (!sanitizedFilter) return null
 
@@ -831,9 +1034,10 @@ async function lookupOpenAlexByTitle(title: string): Promise<OpenAlexWork | null
     `https://api.openalex.org/works?search=${encodeURIComponent(sanitizedFilter)}&per-page=4`
   ]
 
+  const headers = buildOpenAlexAuthHeaders(apiKey)
   for (const url of urls) {
     try {
-      const res = await fetchWithTimeout(url)
+      const res = await fetchWithTimeout(url, REQUEST_TIMEOUT_MS, headers)
       if (!res.ok) continue
       const json = (await res.json()) as { results?: OpenAlexWork[] }
       const candidates = json.results ?? []
@@ -981,6 +1185,7 @@ export async function findRelatedPapersForLocalPaper(
 
   const warnings: string[] = []
   let matchedWork: OpenAlexWork | null = null
+  const openAlexApiKey = db.getAppSettings().openAlexApiKey?.trim() || ''
 
   const firstPage = db.getPaperPages(paperId)[0] ?? null
   const hints = extractPaperIdentityHints(paper, firstPage)
@@ -998,14 +1203,14 @@ export async function findRelatedPapersForLocalPaper(
 
   // L1: Exact DOI lookup in OpenAlex
   for (const doi of hints.dois) {
-    matchedWork = await lookupOpenAlexByDoi(doi)
+    matchedWork = await lookupOpenAlexByDoi(doi, openAlexApiKey)
     if (matchedWork) break
   }
 
   // L2: arXiv standard DOI lookup in OpenAlex (10.48550/arxiv.{id})
   if (!matchedWork) {
     for (const arxivId of hints.arxivIds) {
-      matchedWork = await lookupOpenAlexByDoi(`10.48550/arxiv.${arxivId}`)
+      matchedWork = await lookupOpenAlexByDoi(`10.48550/arxiv.${arxivId}`, openAlexApiKey)
       if (matchedWork) break
       // If OpenAlex hasn't indexed this arXiv paper yet, fetch official title from arXiv API
       const officialTitle = await resolveArxivTitle(arxivId)
@@ -1021,7 +1226,7 @@ export async function findRelatedPapersForLocalPaper(
   // L3: OpenAlex title search across candidate titles (English candidates prioritized over Chinese headings)
   if (!matchedWork) {
     for (const title of hints.candidateTitles.slice(0, 4)) {
-      matchedWork = await lookupOpenAlexByTitle(title)
+      matchedWork = await lookupOpenAlexByTitle(title, openAlexApiKey)
       if (matchedWork) break
     }
   }
@@ -1030,7 +1235,7 @@ export async function findRelatedPapersForLocalPaper(
   if (!matchedWork && hints.candidateTitles.length > 0) {
     const resolvedDoi = await lookupDoiViaCrossref(hints.candidateTitles[0])
     if (resolvedDoi) {
-      matchedWork = await lookupOpenAlexByDoi(resolvedDoi)
+      matchedWork = await lookupOpenAlexByDoi(resolvedDoi, openAlexApiKey)
     }
   }
 
@@ -1039,9 +1244,9 @@ export async function findRelatedPapersForLocalPaper(
     const refUrls = (matchedWork.referenced_works ?? []).slice(0, 10)
 
     const [citedSettled, relSettled, refSettled] = await Promise.allSettled([
-      fetchOpenAlexCitedBy(matchedWork.id, 10),
-      fetchOpenAlexWorksByIds(relatedUrls),
-      fetchOpenAlexWorksByIds(refUrls)
+      fetchOpenAlexCitedBy(matchedWork.id, 10, openAlexApiKey),
+      fetchOpenAlexWorksByIds(relatedUrls, openAlexApiKey),
+      fetchOpenAlexWorksByIds(refUrls, openAlexApiKey)
     ])
 
     const rawCitedBy = citedSettled.status === 'fulfilled' ? citedSettled.value : []
@@ -1145,4 +1350,90 @@ export async function findRelatedPapersForLocalPaper(
     references: [],
     warnings: ['暂未自动匹配到该文献，可在上方输入真实论文标题、arXiv 号或 DOI 手动匹配。']
   }
+}
+
+export interface OpenPdfFallbackResult {
+  arxivId: string | null
+  pdfUrl: string | null
+  doi: string | null
+}
+
+/**
+ * Silently resolves an open-access PDF / arXiv link for discovered papers (e.g., from Scholar Inbox)
+ * that lack direct pdfUrl / arxivId, using DOI lookup first and strict title matching against
+ * OpenAlex & arXiv second.
+ */
+export async function resolveOpenPdfFallback(
+  item: Pick<DiscoveryPaperItem, 'title' | 'doi' | 'arxivId' | 'pdfUrl'>,
+  openAlexApiKey?: string
+): Promise<OpenPdfFallbackResult | null> {
+  if (item.arxivId || item.pdfUrl) {
+    return {
+      arxivId: item.arxivId ?? null,
+      pdfUrl: item.pdfUrl ?? (item.arxivId ? `https://arxiv.org/pdf/${item.arxivId}.pdf` : null),
+      doi: item.doi ?? null
+    }
+  }
+
+  // 1. Exact DOI lookup via OpenAlex
+  if (item.doi) {
+    try {
+      const work = await lookupOpenAlexByDoi(item.doi, openAlexApiKey)
+      const parsed = work ? parseOpenAlexWork(work) : null
+      if (parsed && (parsed.arxivId || parsed.pdfUrl)) {
+        return {
+          arxivId: parsed.arxivId,
+          pdfUrl: parsed.pdfUrl,
+          doi: parsed.doi ?? item.doi
+        }
+      }
+    } catch {
+      // Fall through to title lookup
+    }
+  }
+
+  // 2. Strict title lookup across arXiv & OpenAlex
+  const cleanTitle = (item.title ?? '').trim()
+  if (cleanTitle.length < 8) return null
+
+  const [arxivSettled, openAlexSettled] = await Promise.allSettled([
+    searchArxiv(cleanTitle, 'relevance', 5),
+    lookupOpenAlexByTitle(cleanTitle, openAlexApiKey)
+  ])
+
+  if (arxivSettled.status === 'fulfilled') {
+    let bestItem: DiscoveryPaperItem | null = null
+    let bestScore = 0
+    for (const cand of arxivSettled.value) {
+      if (!cand.arxivId && !cand.pdfUrl) continue
+      const score = scoreTitleMatch(cleanTitle, cand.title)
+      if (score > bestScore) {
+        bestScore = score
+        bestItem = cand
+      }
+    }
+    if (bestItem && bestScore >= 0.82) {
+      return {
+        arxivId: bestItem.arxivId,
+        pdfUrl: bestItem.pdfUrl,
+        doi: bestItem.doi ?? item.doi ?? null
+      }
+    }
+  }
+
+  if (openAlexSettled.status === 'fulfilled' && openAlexSettled.value) {
+    const parsed = parseOpenAlexWork(openAlexSettled.value)
+    if (parsed && (parsed.arxivId || parsed.pdfUrl)) {
+      const score = scoreTitleMatch(cleanTitle, parsed.title)
+      if (score >= 0.8) {
+        return {
+          arxivId: parsed.arxivId,
+          pdfUrl: parsed.pdfUrl,
+          doi: parsed.doi ?? item.doi ?? null
+        }
+      }
+    }
+  }
+
+  return null
 }

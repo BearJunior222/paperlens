@@ -28,9 +28,22 @@ const defaultSleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms))
 
 /**
+ * Lucene/arXiv index stopwords that are not indexed in arXiv search fields.
+ * Including them in `all:w1+AND+all:w2` causes 0-result queries (e.g. "Attention Is All You Need").
+ */
+const ARXIV_STOPWORDS = new Set([
+  'a', 'an', 'the', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
+  'of', 'in', 'on', 'at', 'to', 'for', 'with', 'by', 'from', 'as', 'into',
+  'about', 'that', 'this', 'these', 'those', 'it', 'its', 'we', 'our',
+  'you', 'your', 'all', 'or', 'and', 'not', 'but', 'if', 'then', 'than',
+  'can', 'will', 'may', 'do', 'does', 'did', 'has', 'have', 'had', 'via'
+])
+
+/**
  * Builds a properly formatted arXiv API query URL:
  * - Direct arXiv IDs use `id_list=` for instant exact lookup.
- * - Multi-word queries are tokenized into Lucene `all:w1+AND+all:w2` so arXiv never stalls/times out.
+ * - Multi-word queries filter arXiv Lucene stopwords before joining with `+AND+`
+ *   so titles like "Attention Is All You Need" never return 0 results.
  */
 export function buildArxivSearchUrl(
   rawQuery: string,
@@ -47,11 +60,13 @@ export function buildArxivSearchUrl(
     .replace(/[:"()[\]{},;!?/\\]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
-  const tokens = sanitized
+  const rawTokens = sanitized
     .split(' ')
     .map((t) => t.trim())
     .filter((t) => t.length > 0 && !/^(?:AND|OR|ANDNOT)$/i.test(t))
-    .slice(0, 8)
+
+  const nonStopTokens = rawTokens.filter((t) => !ARXIV_STOPWORDS.has(t.toLowerCase()))
+  const tokens = (nonStopTokens.length > 0 ? nonStopTokens : rawTokens).slice(0, 8)
 
   const searchExpr =
     tokens.length <= 1
@@ -60,6 +75,20 @@ export function buildArxivSearchUrl(
 
   const sortBy = sort === 'recent' ? 'submittedDate' : 'relevance'
   return `https://export.arxiv.org/api/query?search_query=${searchExpr}&start=0&max_results=${limit}&sortBy=${sortBy}&sortOrder=descending`
+}
+
+/**
+ * Builds an exact title phrase query (`ti:"..."`) for arXiv so well-known paper titles
+ * containing stopwords (e.g. "Attention Is All You Need") surface at position #1.
+ */
+export function buildArxivExactTitleUrl(rawQuery: string, limit = 5): string {
+  const sanitized = rawQuery
+    .trim()
+    .replace(/[:"()[\]{},;!?/\\]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const encodedPhrase = encodeURIComponent(sanitized).replace(/%20/g, '+')
+  return `https://export.arxiv.org/api/query?search_query=ti:%22${encodedPhrase}%22&start=0&max_results=${limit}&sortBy=relevance&sortOrder=descending`
 }
 
 function parseRetryAfterMs(headerVal: string | null): number | null {

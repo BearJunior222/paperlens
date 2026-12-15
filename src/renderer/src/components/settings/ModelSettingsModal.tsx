@@ -40,6 +40,9 @@ import {
   type ModelProfile,
   type PythonEnvStatus,
   type SaveModelProfileInput,
+  type ScholarInboxFeedbackSummary,
+  type ScholarInboxPluginConfig,
+  type ScholarInboxStatus,
   type SettingsTabId,
   type StorageCleanupCategoryId,
   type StorageScanReport
@@ -196,6 +199,7 @@ export const ModelSettingsModal: React.FC = () => {
     resetShortcuts,
     refreshExtensions,
     toggleExtension,
+    setScholarInboxSession,
     showToast
   } = useAppStore()
 
@@ -254,6 +258,8 @@ export const ModelSettingsModal: React.FC = () => {
   // General tab state (strictly global)
   const [defaultTabDraft, setDefaultTabDraft] = useState<SettingsTabId>('models')
   const [pythonPathDraft, setPythonPathDraft] = useState('')
+  const [openAlexApiKeyDraft, setOpenAlexApiKeyDraft] = useState('')
+  const [showOpenAlexKey, setShowOpenAlexKey] = useState(false)
   const [savingGeneral, setSavingGeneral] = useState(false)
   const [checkingPy, setCheckingPy] = useState(false)
   const [pyStatus, setPyStatus] = useState<PythonEnvStatus | null>(null)
@@ -324,6 +330,22 @@ export const ModelSettingsModal: React.FC = () => {
     })
   const [savingDiscoveryTranslate, setSavingDiscoveryTranslate] = useState(false)
 
+  // Plugin config states: Scholar Inbox
+  const [scholarInboxConfig, setScholarInboxConfig] = useState<ScholarInboxPluginConfig>({
+    autoBookmarkOnImport: true,
+    alignedRankingMode: 'freshness-boost'
+  })
+  const [scholarInboxStatus, setScholarInboxStatus] = useState<ScholarInboxStatus | null>(null)
+  const [scholarInboxFeedback, setScholarInboxFeedback] =
+    useState<ScholarInboxFeedbackSummary | null>(null)
+  const [savingScholarInbox, setSavingScholarInbox] = useState(false)
+  const [checkingScholarInbox, setCheckingScholarInbox] = useState(false)
+  const [loggingInScholarWindow, setLoggingInScholarWindow] = useState(false)
+  const [showScholarMagicInput, setShowScholarMagicInput] = useState(false)
+  const [scholarMagicLink, setScholarMagicLink] = useState('')
+  const [bindingScholarMagic, setBindingScholarMagic] = useState(false)
+  const [showScholarDismissedList, setShowScholarDismissedList] = useState(false)
+
   // General tab bottom section: manual storage & cache cleanup state
   const [storageReport, setStorageReport] = useState<StorageScanReport | null>(null)
   const [scanningStorage, setScanningStorage] = useState(false)
@@ -368,6 +390,8 @@ export const ModelSettingsModal: React.FC = () => {
     setActiveTab(preferredTab)
     setDefaultTabDraft(preferredTab)
     setPythonPathDraft(appSettings.pythonPath)
+    setOpenAlexApiKeyDraft(appSettings.openAlexApiKey ?? '')
+    setShowOpenAlexKey(false)
     setBabeldocCheck(null)
     setShowBabeldocKey(false)
     void refreshExtensions()
@@ -377,6 +401,18 @@ export const ModelSettingsModal: React.FC = () => {
     void window.api.discoveryTranslate?.getConfig?.().then((cfg) => {
       if (cfg) setDiscoveryTranslateConfig(cfg)
     })
+    void window.api.scholarInbox?.getConfig?.().then((cfg) => {
+      if (cfg) setScholarInboxConfig(cfg)
+    })
+    void window.api.scholarInbox?.getStatus?.(false).then((st) => {
+      if (st) setScholarInboxStatus(st)
+    })
+    void window.api.scholarInbox?.getFeedback?.().then((fb) => {
+      if (fb) setScholarInboxFeedback(fb)
+    })
+    setShowScholarMagicInput(false)
+    setScholarMagicLink('')
+    setShowScholarDismissedList(false)
 
     if (activePaper) {
       setPersonaDraft(activePaper.readerPersona ?? '')
@@ -898,7 +934,8 @@ export const ModelSettingsModal: React.FC = () => {
     try {
       await saveAppSettings({
         defaultSettingsTab: defaultTabDraft,
-        pythonPath: pythonPathDraft
+        pythonPath: pythonPathDraft,
+        openAlexApiKey: openAlexApiKeyDraft
       })
     } finally {
       setSavingGeneral(false)
@@ -1001,6 +1038,133 @@ export const ModelSettingsModal: React.FC = () => {
     } finally {
       setSavingDiscoveryTranslate(false)
     }
+  }
+
+  const handleUpdateScholarInboxConfig = async (patch: Partial<ScholarInboxPluginConfig>) => {
+    setSavingScholarInbox(true)
+    try {
+      const next = await window.api.scholarInbox.saveConfig(patch)
+      setScholarInboxConfig(next)
+      if (patch.alignedRankingMode) {
+        setScholarInboxSession({
+          alignedLoaded: false,
+          alignedTimeWindow: patch.alignedRankingMode === 'semantic-equal' ? 'all' : '1y'
+        })
+      }
+      showToast('Scholar Inbox 配置已更新', 'success')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '保存 Scholar Inbox 配置失败', 'error')
+    } finally {
+      setSavingScholarInbox(false)
+    }
+  }
+
+  const handleCheckScholarInboxStatus = async () => {
+    setCheckingScholarInbox(true)
+    try {
+      const st = await window.api.scholarInbox.getStatus(true)
+      setScholarInboxStatus(st)
+      setScholarInboxSession({ status: st })
+      showToast(
+        st.connected
+          ? `Scholar Inbox 会话有效（${st.accountLabel || '已连接'}）`
+          : st.lastError || '尚未连接 Scholar Inbox',
+        st.connected ? 'success' : 'info'
+      )
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '检测会话失败', 'error')
+    } finally {
+      setCheckingScholarInbox(false)
+    }
+  }
+
+  const handleOpenScholarLoginWindow = async () => {
+    setLoggingInScholarWindow(true)
+    try {
+      const res = await window.api.scholarInbox.openLoginWindow()
+      if (res.ok) {
+        setScholarInboxStatus(res.status)
+        setScholarInboxSession({
+          status: res.status,
+          digestLoaded: false,
+          alignedLoaded: false,
+          trendingLoaded: false,
+          collectionsLoaded: false
+        })
+        showToast(res.message || 'Scholar Inbox 连接成功', 'success')
+      } else if (!res.canceled) {
+        showToast(res.message || '登录未完成', 'error')
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '打开登录窗口失败', 'error')
+    } finally {
+      setLoggingInScholarWindow(false)
+    }
+  }
+
+  const handleBindScholarMagicLink = async () => {
+    if (!scholarMagicLink.trim() || bindingScholarMagic) return
+    setBindingScholarMagic(true)
+    try {
+      const res = await window.api.scholarInbox.loginWithMagicLink(scholarMagicLink.trim())
+      setScholarInboxStatus(res.status)
+      setScholarMagicLink('')
+      setShowScholarMagicInput(false)
+      setScholarInboxSession({
+        status: res.status,
+        digestLoaded: false,
+        alignedLoaded: false,
+        trendingLoaded: false,
+        collectionsLoaded: false
+      })
+      showToast(res.message || 'Scholar Inbox 绑定成功', 'success')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Magic Link 登录失败', 'error')
+    } finally {
+      setBindingScholarMagic(false)
+    }
+  }
+
+  const handleLogoutScholarInbox = async () => {
+    const st = await window.api.scholarInbox.logout()
+    setScholarInboxStatus(st)
+    setScholarInboxSession({
+      status: st,
+      digestLoaded: false,
+      digestItems: [],
+      alignedLoaded: false,
+      alignedItems: [],
+      trendingLoaded: false,
+      trendingItems: [],
+      collectionsLoaded: false,
+      collections: [],
+      collectionItems: [],
+      searchItems: []
+    })
+    showToast('已退出 Scholar Inbox 登录', 'info')
+  }
+
+  const handleRestoreScholarDismissed = async (key: string) => {
+    const fb = await window.api.scholarInbox.restoreDismissed(key)
+    setScholarInboxFeedback(fb)
+    setScholarInboxSession({
+      digestLoaded: false,
+      alignedLoaded: false,
+      trendingLoaded: false
+    })
+    showToast('已恢复该篇论文并撤销其负反馈词', 'success')
+  }
+
+  const handleClearScholarFeedback = async () => {
+    const fb = await window.api.scholarInbox.clearFeedback(null)
+    setScholarInboxFeedback(fb)
+    setShowScholarDismissedList(false)
+    setScholarInboxSession({
+      digestLoaded: false,
+      alignedLoaded: false,
+      trendingLoaded: false
+    })
+    showToast('已清空全部本地负反馈与屏蔽记录', 'success')
   }
 
   const handleScanStorage = async (silent = false) => {
@@ -2021,6 +2185,81 @@ export const ModelSettingsModal: React.FC = () => {
                         )}
                       </div>
                     )}
+
+                    <div className="flex items-center justify-between gap-3 border-t border-apple-separator pt-3">
+                      <div className="min-w-0">
+                        <div className="text-[12.5px] font-medium text-apple-primary">
+                          OpenAlex API Key（可选）
+                        </div>
+                        <p className="mt-0.5 text-[11.5px] leading-relaxed text-apple-label-secondary">
+                          留空默认匿名检索；若共享网络触发 OpenAlex 429 额度耗尽，可在{' '}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void window.api.papers.openExternal('https://openalex.org/settings/api')
+                            }
+                            className="text-apple-accent-text hover:underline"
+                          >
+                            openalex.org
+                          </button>{' '}
+                          免费领取个人 Key 填入此处（本地 DPAPI 加密存储）。
+                        </p>
+                      </div>
+                      <div className="relative flex w-56 shrink-0 items-center">
+                        <input
+                          type={showOpenAlexKey ? 'text' : 'password'}
+                          value={openAlexApiKeyDraft}
+                          onChange={(e) => setOpenAlexApiKeyDraft(e.target.value)}
+                          placeholder="留空默认匿名"
+                          className="apple-input h-8 w-full rounded-xl pl-2.5 pr-8 font-mono text-[12px]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowOpenAlexKey((v) => !v)}
+                          aria-label={showOpenAlexKey ? '隐藏 OpenAlex API Key' : '显示 OpenAlex API Key'}
+                          className="absolute right-2 text-apple-label-tertiary hover:text-apple-primary"
+                        >
+                          {showOpenAlexKey ? (
+                            <EyeOff className="h-3.5 w-3.5" />
+                          ) : (
+                            <Eye className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3 border-t border-apple-separator pt-3">
+                      <div className="min-w-0">
+                        <div className="text-[12.5px] font-medium text-apple-primary">
+                          生成 PyTorch 代码后自动编译验算与修复
+                        </div>
+                        <p className="mt-0.5 text-[11.5px] leading-relaxed text-apple-label-secondary">
+                          AI 输出可运行 PyTorch 例程后，自动在隔离沙箱完成语法编译与运行检验；若报 Traceback 自动静默修复（最多 3 轮）并就地更新为通过版本。
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={appSettings.autoVerifyPythonCode}
+                        onClick={() =>
+                          void saveAppSettings(
+                            { autoVerifyPythonCode: !appSettings.autoVerifyPythonCode },
+                            true
+                          )
+                        }
+                        className={`relative inline-flex h-[22px] w-[38px] shrink-0 cursor-pointer items-center rounded-full transition-colors ${
+                          appSettings.autoVerifyPythonCode
+                            ? 'bg-apple-success-fill'
+                            : 'bg-apple-fill-secondary'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-[18px] w-[18px] transform rounded-full bg-white shadow-sm transition-transform ${
+                            appSettings.autoVerifyPythonCode ? 'translate-x-[18px]' : 'translate-x-[2px]'
+                          }`}
+                        />
+                      </button>
+                    </div>
                   </div>
                 </section>
 
@@ -2700,6 +2939,260 @@ export const ModelSettingsModal: React.FC = () => {
                                   </option>
                                 ))}
                               </select>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Inline Config Panel: Scholar Inbox Plugin */}
+                        {ext.id === 'scholar-inbox' && ext.enabled && (
+                          <div className="mt-3.5 space-y-3 rounded-2xl border border-apple-separator bg-apple-window/85 p-3.5">
+                            {/* Account connection status & login actions */}
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex min-w-0 items-center gap-1.5 text-[12px]">
+                                {scholarInboxStatus?.connected ? (
+                                  <>
+                                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-apple-success" />
+                                    <span className="truncate font-medium text-apple-primary">
+                                      已连接 · {scholarInboxStatus.accountLabel || 'Scholar Inbox'}
+                                    </span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <XCircle className="h-3.5 w-3.5 shrink-0 text-apple-label-tertiary" />
+                                    <span className="text-apple-label-secondary">
+                                      {scholarInboxStatus?.lastError || '尚未连接 Scholar Inbox 账号'}
+                                    </span>
+                                  </>
+                                )}
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {scholarInboxStatus?.connected ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={checkingScholarInbox}
+                                      onClick={() => void handleCheckScholarInboxStatus()}
+                                      className="apple-btn-secondary flex h-7 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium disabled:opacity-50"
+                                    >
+                                      {checkingScholarInbox && (
+                                        <Loader2 className="h-3 w-3 animate-spin" />
+                                      )}
+                                      检测会话
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleLogoutScholarInbox()}
+                                      className="apple-btn-ghost h-7 rounded-full px-2.5 text-[11.5px] text-apple-danger"
+                                    >
+                                      退出登录
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={loggingInScholarWindow}
+                                      onClick={() => void handleOpenScholarLoginWindow()}
+                                      className="apple-btn-primary flex h-7 items-center gap-1 rounded-full px-3 text-[11.5px] font-medium disabled:opacity-50"
+                                    >
+                                      {loggingInScholarWindow && (
+                                        <Loader2 className="h-3 w-3 animate-spin" />
+                                      )}
+                                      打开官方登录窗口
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setShowScholarMagicInput((v) => !v)}
+                                      className="apple-btn-secondary h-7 rounded-full px-2.5 text-[11.5px] font-medium"
+                                    >
+                                      {showScholarMagicInput ? '收起 Magic Link' : '粘贴 Magic Link'}
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+
+                            {!scholarInboxStatus?.connected && showScholarMagicInput && (
+                              <div className="flex items-center gap-2">
+                                <input
+                                  type="password"
+                                  value={scholarMagicLink}
+                                  onChange={(e) => setScholarMagicLink(e.target.value)}
+                                  placeholder="粘贴含 sha_key= 的 Scholar Inbox 登录链接..."
+                                  className="apple-input h-8 min-w-0 flex-1 rounded-xl px-2.5 font-mono text-[12px]"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={!scholarMagicLink.trim() || bindingScholarMagic}
+                                  onClick={() => void handleBindScholarMagicLink()}
+                                  className="apple-btn-primary flex h-8 shrink-0 items-center gap-1 rounded-xl px-3 text-[12px] font-medium disabled:opacity-45"
+                                >
+                                  {bindingScholarMagic && (
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                  )}
+                                  绑定
+                                </button>
+                              </div>
+                            )}
+
+                            {/* Auto-bookmark on import */}
+                            <div className="flex items-center justify-between gap-3 border-t border-apple-separator pt-2.5">
+                              <div className="min-w-0">
+                                <div className="text-[12.5px] font-medium text-apple-primary">
+                                  导入时自动添加云端书签
+                                </div>
+                                <div className="text-[11.5px] text-apple-label-secondary">
+                                  将你的导入行为反馈给 Scholar Inbox，帮助持续优化次日云端推荐模型
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                role="switch"
+                                disabled={savingScholarInbox}
+                                aria-checked={scholarInboxConfig.autoBookmarkOnImport}
+                                aria-label="导入时自动添加云端书签"
+                                onClick={() =>
+                                  void handleUpdateScholarInboxConfig({
+                                    autoBookmarkOnImport: !scholarInboxConfig.autoBookmarkOnImport
+                                  })
+                                }
+                                className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-0 p-0.5 transition-colors duration-200 disabled:opacity-50 ${
+                                  scholarInboxConfig.autoBookmarkOnImport
+                                    ? 'bg-apple-switch'
+                                    : 'bg-apple-switch-off'
+                                }`}
+                              >
+                                <span
+                                  className={`pointer-events-none inline-block h-4 w-4 rounded-full border-0 bg-white shadow-sm transition-transform duration-200 ${
+                                    scholarInboxConfig.autoBookmarkOnImport
+                                      ? 'translate-x-4'
+                                      : 'translate-x-0'
+                                  }`}
+                                />
+                              </button>
+                            </div>
+
+                            {/* Aligned ranking freshness mode (Decision B7) */}
+                            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-apple-separator pt-2.5">
+                              <div className="min-w-0">
+                                <div className="text-[12.5px] font-medium text-apple-primary">
+                                  「贴合近读」时效排序策略
+                                </div>
+                                <div className="text-[11.5px] text-apple-label-secondary">
+                                  新鲜度加权优先前沿新作（高匹配经典老论文受保护）；纯语义平等不区分年份
+                                </div>
+                              </div>
+                              <div className="apple-segmented flex shrink-0 items-center text-[11px] font-medium">
+                                <button
+                                  type="button"
+                                  disabled={savingScholarInbox}
+                                  onClick={() =>
+                                    void handleUpdateScholarInboxConfig({
+                                      alignedRankingMode: 'freshness-boost'
+                                    })
+                                  }
+                                  className={`h-6 rounded-full px-2.5 transition ${
+                                    scholarInboxConfig.alignedRankingMode === 'freshness-boost'
+                                      ? 'apple-segmented-active'
+                                      : 'text-apple-label-secondary hover:text-apple-primary'
+                                  }`}
+                                >
+                                  新鲜度加权
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={savingScholarInbox}
+                                  onClick={() =>
+                                    void handleUpdateScholarInboxConfig({
+                                      alignedRankingMode: 'semantic-equal'
+                                    })
+                                  }
+                                  className={`h-6 rounded-full px-2.5 transition ${
+                                    scholarInboxConfig.alignedRankingMode === 'semantic-equal'
+                                      ? 'apple-segmented-active'
+                                      : 'text-apple-label-secondary hover:text-apple-primary'
+                                  }`}
+                                >
+                                  纯语义平等
+                                </button>
+                              </div>
+                            </div>
+
+                            {/* Local negative feedback & dismissed papers management (Decision N5) */}
+                            <div className="border-t border-apple-separator pt-2.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setShowScholarDismissedList((v) => !v)}
+                                  className="flex items-center gap-1 text-[12px] font-medium text-apple-primary hover:text-apple-accent-text"
+                                >
+                                  {showScholarDismissedList ? (
+                                    <ChevronDown className="h-3.5 w-3.5" />
+                                  ) : (
+                                    <ChevronRight className="h-3.5 w-3.5" />
+                                  )}
+                                  <span>
+                                    本地屏蔽与负反馈（已隐藏{' '}
+                                    {scholarInboxFeedback?.dismissedPapers.length ?? 0} 篇
+                                    {(scholarInboxFeedback?.activeNegativeTermCount ?? 0) > 0
+                                      ? ` · ${scholarInboxFeedback?.activeNegativeTermCount} 个降权词`
+                                      : ''}
+                                    ）
+                                  </span>
+                                </button>
+
+                                {((scholarInboxFeedback?.dismissedPapers.length ?? 0) > 0 ||
+                                  (scholarInboxFeedback?.activeNegativeTermCount ?? 0) > 0) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleClearScholarFeedback()}
+                                    className="apple-btn-ghost h-6 rounded-full px-2.5 text-[11px] text-apple-danger"
+                                  >
+                                    一键重置
+                                  </button>
+                                )}
+                              </div>
+
+                              {showScholarDismissedList && (
+                                <div className="mt-2 max-h-40 space-y-1 overflow-y-auto rounded-xl border border-apple-separator bg-apple-window px-2.5 py-2">
+                                  {!scholarInboxFeedback ||
+                                  scholarInboxFeedback.dismissedPapers.length === 0 ? (
+                                    <div className="py-2 text-center text-[11.5px] text-apple-label-tertiary">
+                                      暂无已屏蔽文献
+                                    </div>
+                                  ) : (
+                                    scholarInboxFeedback.dismissedPapers.map((entry) => (
+                                      <div
+                                        key={entry.key}
+                                        className="flex items-center justify-between gap-2 rounded-lg px-1.5 py-1 text-[11.5px] hover:bg-apple-hover"
+                                      >
+                                        <div className="min-w-0 flex-1">
+                                          <div className="truncate text-apple-primary" title={entry.title}>
+                                            {entry.title}
+                                          </div>
+                                          <div className="text-[10.5px] text-apple-label-tertiary">
+                                            {entry.mode === 'hide-and-downrank'
+                                              ? `降权同类（${entry.scopeLabel}）`
+                                              : '仅隐藏单篇'}
+                                          </div>
+                                        </div>
+                                        <button
+                                          type="button"
+                                          onClick={() => void handleRestoreScholarDismissed(entry.key)}
+                                          className="apple-btn-secondary h-6 shrink-0 rounded-full px-2.5 text-[11px]"
+                                        >
+                                          恢复
+                                        </button>
+                                      </div>
+                                    ))
+                                  )}
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="text-[11px] text-apple-label-tertiary">
+                              会话 Cookie 仅经 Windows DPAPI 加密存于本地 data/paperlens.db；关闭插件后不发起任何联网请求。
                             </div>
                           </div>
                         )}

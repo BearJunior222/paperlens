@@ -11,9 +11,10 @@ import {
   Square,
   X
 } from 'lucide-react'
-import type { DiscoveryPaperItem, DiscoverySort, PaperRecord, ProjectRecord } from '@shared/types'
+import type { DiscoveryPaperItem, DiscoverySort, ProjectRecord } from '@shared/types'
 import { useAppStore } from '../../store/useAppStore'
 import { ConfirmModal } from '../common/ConfirmModal'
+import { ScholarInboxPanel, resolvePaperLibraryStatus } from './ScholarInboxPanel'
 
 interface PaperDiscoveryModalProps {
   open: boolean
@@ -28,42 +29,6 @@ const SUGGESTED_QUERIES = [
   'Diffusion transformer video generation',
   'Test-time compute scaling LLM'
 ]
-
-function normalizeTitleForMatch(s: string): string {
-  return s
-    .toLowerCase()
-    .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, ' ')
-    .trim()
-}
-
-function resolveLiveExistingPaperId(
-  item: DiscoveryPaperItem,
-  papers: PaperRecord[]
-): string | null {
-  if (item.existingPaperId && papers.some((p) => p.id === item.existingPaperId)) {
-    return item.existingPaperId
-  }
-  const cleanArxiv = item.arxivId?.trim().toLowerCase().replace(/v\d+$/i, '') ?? ''
-  const cleanDoi = item.doi?.trim().toLowerCase() ?? ''
-  const cleanTitle = normalizeTitleForMatch(item.title)
-  for (const p of papers) {
-    if (
-      cleanArxiv &&
-      p.sourceType === 'arxiv' &&
-      p.sourceId &&
-      p.sourceId.trim().toLowerCase().replace(/v\d+$/i, '') === cleanArxiv
-    ) {
-      return p.id
-    }
-    if (cleanDoi && p.sourceType === 'doi' && p.sourceId?.trim().toLowerCase() === cleanDoi) {
-      return p.id
-    }
-    if (cleanTitle.length >= 10 && normalizeTitleForMatch(p.title) === cleanTitle) {
-      return p.id
-    }
-  }
-  return null
-}
 
 export const PaperDiscoveryModal: React.FC<PaperDiscoveryModalProps> = ({
   open,
@@ -93,8 +58,10 @@ export const PaperDiscoveryModal: React.FC<PaperDiscoveryModalProps> = ({
     appSettings.enabledExtensions['discovery-translate']
   )
   const babeldocEnabled = Boolean(appSettings.enabledExtensions['babeldoc-translate'])
+  const scholarInboxEnabled = Boolean(appSettings.enabledExtensions['scholar-inbox'])
 
-  const { query, sort, onlyOpenPdf, hasSearched, items, warnings } = discoverySession
+  const { activeSource, query, sort, onlyOpenPdf, hasSearched, items, warnings } = discoverySession
+  const effectiveSource = scholarInboxEnabled ? activeSource : 'builtin'
 
   const [searching, setSearching] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -103,14 +70,17 @@ export const PaperDiscoveryModal: React.FC<PaperDiscoveryModalProps> = ({
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set())
   const [showOriginalKeys, setShowOriginalKeys] = useState<Set<string>>(() => new Set())
   const [pendingBabelDocItem, setPendingBabelDocItem] = useState<DiscoveryPaperItem | null>(null)
+  const [scholarSubPopoverOpen, setScholarSubPopoverOpen] = useState(false)
   const inputRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
     if (!open) return
-    setTimeout(() => inputRef.current?.focus(), 20)
+    if (effectiveSource === 'builtin') {
+      setTimeout(() => inputRef.current?.focus(), 20)
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (pendingBabelDocItem) return
+        if (pendingBabelDocItem || scholarSubPopoverOpen) return
         e.preventDefault()
         e.stopPropagation()
         onClose()
@@ -118,12 +88,14 @@ export const PaperDiscoveryModal: React.FC<PaperDiscoveryModalProps> = ({
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [open, onClose, pendingBabelDocItem])
+  }, [open, onClose, pendingBabelDocItem, scholarSubPopoverOpen, effectiveSource])
 
   useEffect(() => {
-    if (!open || !discoveryTranslateEnabled || items.length === 0) return
+    if (!open || effectiveSource !== 'builtin' || !discoveryTranslateEnabled || items.length === 0) {
+      return
+    }
     void hydrateCachedDiscoveryTranslations(items.map((it) => it.key))
-  }, [open, discoveryTranslateEnabled, items, hydrateCachedDiscoveryTranslations])
+  }, [open, effectiveSource, discoveryTranslateEnabled, items, hydrateCachedDiscoveryTranslations])
 
   if (!open) return null
 
@@ -185,6 +157,18 @@ export const PaperDiscoveryModal: React.FC<PaperDiscoveryModalProps> = ({
           `已将「${target.title.slice(0, 32)}」加入后台翻译队列，不影响当前操作`,
           'info'
         )
+        // Auto-bookmark Scholar Inbox paper if configured
+        if (scholarInboxEnabled && target.scholarInboxId && !target.bookmarked) {
+          void window.api.scholarInbox
+            ?.getConfig?.()
+            .then((cfg) => {
+              if (cfg?.autoBookmarkOnImport && target.scholarInboxId) {
+                return window.api.scholarInbox.toggleBookmark(target.scholarInboxId, true)
+              }
+              return false
+            })
+            .catch(() => {})
+        }
       } else if (res.skippedDuplicates.length > 0) {
         const existing = res.skippedDuplicates[0]
         showToast(`文献「${existing.title}」已在文献库中，无需重复翻译`, 'info')
@@ -341,22 +325,57 @@ export const PaperDiscoveryModal: React.FC<PaperDiscoveryModalProps> = ({
           className="apple-sheet flex h-[680px] max-h-[calc(100vh-5rem)] w-full max-w-[960px] select-text flex-col overflow-hidden rounded-[22px] text-apple-primary"
         >
           {/* Header */}
-          <div className="flex shrink-0 items-center justify-between border-b border-apple-separator bg-apple-window/70 px-5 py-3.5">
-            <div className="flex items-center gap-2.5">
-              <Compass className="h-4 w-4 text-apple-label-secondary" />
-              <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-apple-primary">
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-apple-separator bg-apple-window/70 px-5 py-3.5">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <Compass className="h-4 w-4 shrink-0 text-apple-label-secondary" />
+              <h2 className="shrink-0 text-[15px] font-semibold tracking-[-0.015em] text-apple-primary">
                 发现学术论文
               </h2>
-              <span className="rounded-full bg-apple-fill-tertiary px-2.5 py-0.5 text-[11px] font-medium text-apple-label-secondary">
-                OpenAlex + arXiv · 0 Token
-              </span>
+              {scholarInboxEnabled ? (
+                <div className="apple-segmented flex shrink-0 items-center text-[11.5px] font-medium">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (effectiveSource === 'builtin') return
+                      cancelDiscoveryTranslations()
+                      setDiscoverySession({ activeSource: 'builtin' })
+                    }}
+                    className={`h-6 rounded-full px-3 transition ${
+                      effectiveSource === 'builtin'
+                        ? 'apple-segmented-active'
+                        : 'text-apple-label-secondary hover:text-apple-primary'
+                    }`}
+                  >
+                    OpenAlex + arXiv
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (effectiveSource === 'scholar-inbox') return
+                      cancelDiscoveryTranslations()
+                      setDiscoverySession({ activeSource: 'scholar-inbox' })
+                    }}
+                    className={`h-6 rounded-full px-3 transition ${
+                      effectiveSource === 'scholar-inbox'
+                        ? 'apple-segmented-active'
+                        : 'text-apple-label-secondary hover:text-apple-primary'
+                    }`}
+                  >
+                    Scholar Inbox
+                  </button>
+                </div>
+              ) : (
+                <span className="rounded-full bg-apple-fill-tertiary px-2.5 py-0.5 text-[11px] font-medium text-apple-label-secondary">
+                  OpenAlex + arXiv · 0 Token
+                </span>
+              )}
               {activeProject && (
-                <span className="hidden items-center gap-1.5 rounded-full bg-apple-fill-tertiary px-2.5 py-0.5 text-[11px] text-apple-label-secondary sm:inline-flex">
+                <span className="hidden items-center gap-1.5 truncate rounded-full bg-apple-fill-tertiary px-2.5 py-0.5 text-[11px] text-apple-label-secondary sm:inline-flex">
                   <span
                     style={{ backgroundColor: activeProject.color }}
-                    className="h-1.5 w-1.5 rounded-full"
+                    className="h-1.5 w-1.5 shrink-0 rounded-full"
                   />
-                  导入归入「{activeProject.name}」
+                  <span className="truncate">导入归入「{activeProject.name}」</span>
                 </span>
               )}
             </div>
@@ -364,13 +383,24 @@ export const PaperDiscoveryModal: React.FC<PaperDiscoveryModalProps> = ({
               type="button"
               onClick={onClose}
               aria-label="关闭学术检索"
-              className="apple-btn-ghost flex h-7 w-7 items-center justify-center rounded-full"
+              className="apple-btn-ghost flex h-7 w-7 shrink-0 items-center justify-center rounded-full"
             >
               <X className="h-4 w-4" />
             </button>
           </div>
 
-          {/* Search & Filter Controls */}
+          {effectiveSource === 'scholar-inbox' ? (
+            <ScholarInboxPanel
+              open={open}
+              activeProject={activeProject}
+              activeFolderId={activeFolderId}
+              onCloseModal={onClose}
+              onRequestBabelDocImport={(it) => setPendingBabelDocItem(it)}
+              onSubPopoverChange={setScholarSubPopoverOpen}
+            />
+          ) : (
+            <>
+              {/* Search & Filter Controls */}
           <div className="shrink-0 space-y-2.5 border-b border-apple-separator bg-apple-window px-5 py-3.5">
             <form onSubmit={handleSubmit} className="flex items-center gap-2">
               <div className="apple-search-pill flex h-10 flex-1 items-center gap-2.5 rounded-full pl-4 pr-1.5">
@@ -559,7 +589,14 @@ export const PaperDiscoveryModal: React.FC<PaperDiscoveryModalProps> = ({
                   const isImporting = importingKey === item.key
                   const isDownloading = downloadingKey === item.key
                   const canDirectImport = Boolean(item.pdfUrl || item.arxivId)
-                  const liveExistingId = resolveLiveExistingPaperId(item, papers)
+                  const { inCurrentLocationPaperId, inOtherLocationPaperId } =
+                    resolvePaperLibraryStatus(
+                      item,
+                      papers,
+                      activeProject?.id ?? null,
+                      activeProject ? activeFolderId : null
+                    )
+                  const liveExistingId = inCurrentLocationPaperId
                   const translation = discoveryTranslateEnabled
                     ? discoveryTranslations[item.key]
                     : undefined
@@ -589,7 +626,13 @@ export const PaperDiscoveryModal: React.FC<PaperDiscoveryModalProps> = ({
                                 key={src}
                                 className="rounded-full bg-apple-fill-tertiary px-2 py-0.5 text-[10px] font-medium text-apple-label-secondary"
                               >
-                                {src === 'arxiv' ? 'arXiv' : 'OpenAlex'}
+                                {src === 'arxiv'
+                                  ? 'arXiv'
+                                  : src === 'crossref'
+                                    ? 'Crossref'
+                                    : src === 'scholar-inbox'
+                                      ? 'Scholar Inbox'
+                                      : 'OpenAlex'}
                               </span>
                             ))}
                             {item.year && (
@@ -732,6 +775,19 @@ export const PaperDiscoveryModal: React.FC<PaperDiscoveryModalProps> = ({
                               原文页
                             </button>
                           ) : null}
+                          {!liveExistingId && inOtherLocationPaperId && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onClose()
+                                void openPaper(inOtherLocationPaperId)
+                              }}
+                              title="文献库其他目录已存在此论文，点击打开"
+                              className="text-[10.5px] text-apple-label-tertiary hover:text-apple-accent-text hover:underline"
+                            >
+                              其他目录已有
+                            </button>
+                          )}
                         </div>
                       </div>
 
@@ -768,6 +824,8 @@ export const PaperDiscoveryModal: React.FC<PaperDiscoveryModalProps> = ({
               </div>
             )}
           </div>
+            </>
+          )}
         </div>
       </div>
 

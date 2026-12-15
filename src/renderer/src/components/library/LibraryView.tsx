@@ -56,6 +56,7 @@ import { isEditableEventTarget } from '@shared/shortcuts'
 import { useAppStore } from '../../store/useAppStore'
 import { ConfirmModal } from '../common/ConfirmModal'
 import { PaperDigestModal } from '../reader/PaperDigestModal'
+import { MoveLocationModal } from './MoveLocationModal'
 import { PaperDiscoveryModal } from './PaperDiscoveryModal'
 import { ProjectSettingsModal } from './ProjectSettingsModal'
 
@@ -278,6 +279,7 @@ export const LibraryView: React.FC = () => {
     const onKeyDown = (e: KeyboardEvent) => {
       const hasOpenModal = Boolean(
         settingsOpen ||
+          batchMoveMenuOpen ||
           pendingDelete ||
           pendingFolderImport ||
           confirmBabelDocLocalOpen ||
@@ -312,6 +314,7 @@ export const LibraryView: React.FC = () => {
     papers,
     deletingBatch,
     settingsOpen,
+    batchMoveMenuOpen,
     pendingDelete,
     pendingFolderImport,
     confirmBabelDocLocalOpen,
@@ -2009,6 +2012,18 @@ export const LibraryView: React.FC = () => {
                       }}
                       draggable={!longPressArmed}
                       onPointerDown={(e) => handlePaperCardPointerDown(e, paper.id)}
+                      onContextMenu={(e) => {
+                        const targetEl = e.target as HTMLElement | null
+                        if (targetEl?.closest('button, select, input, a')) return
+                        e.preventDefault()
+                        e.stopPropagation()
+                        setSelectedPaperIds((prev) => {
+                          if (prev.has(paper.id)) return prev
+                          const next = new Set(prev)
+                          next.add(paper.id)
+                          return next
+                        })
+                      }}
                       onDragStart={(e) => {
                         if (longPressMarqueeArmedRef.current) {
                           e.preventDefault()
@@ -2215,54 +2230,34 @@ export const LibraryView: React.FC = () => {
 
               <div className="h-3.5 w-px bg-apple-separator" />
 
-              <div className="relative">
-                <button
-                  type="button"
-                  onClick={() => setBatchMoveMenuOpen((v) => !v)}
-                  className="apple-btn-primary flex h-7 items-center gap-1.5 rounded-full px-3 text-[12px] font-medium"
-                >
-                  <FolderInput className="h-3.5 w-3.5" />
-                  移动到项目
-                </button>
+              <button
+                type="button"
+                onClick={() => setBatchMoveMenuOpen(true)}
+                className="apple-btn-primary flex h-7 items-center gap-1.5 rounded-full px-3 text-[12px] font-medium"
+                title="移动到任意研究项目、子文件夹或未归类"
+              >
+                <FolderInput className="h-3.5 w-3.5" />
+                移动到…
+              </button>
 
-                {batchMoveMenuOpen && (
-                  <>
-                    <div
-                      className="fixed inset-0 z-40"
-                      onClick={() => setBatchMoveMenuOpen(false)}
-                    />
-                    <div className="absolute bottom-9 left-0 z-50 max-h-72 w-60 overflow-y-auto rounded-2xl border border-apple-separator bg-apple-elevated p-1.5 shadow-apple-lg">
-                      <button
-                        type="button"
-                        onClick={() => void handleBatchMoveToLocation(null, null)}
-                        className="apple-source-row flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px]"
-                      >
-                        <Inbox className="h-3.5 w-3.5 shrink-0 text-apple-label-secondary" />
-                        <span className="truncate">未归类</span>
-                      </button>
-
-                      {projects.length > 0 && (
-                        <div className="my-1 h-px bg-apple-separator" />
-                      )}
-
-                      {projects.map((proj) => (
-                        <button
-                          key={proj.id}
-                          type="button"
-                          onClick={() => void handleBatchMoveToLocation(proj.id, null)}
-                          className="apple-source-row flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] font-medium"
-                        >
-                          <span
-                            style={{ backgroundColor: proj.color }}
-                            className="h-2.5 w-2.5 shrink-0 rounded-full"
-                          />
-                          <span className="truncate">{proj.name}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </>
-                )}
-              </div>
+              <MoveLocationModal
+                open={batchMoveMenuOpen}
+                selectedCount={selectedPaperIds.size}
+                projects={projects}
+                folders={folders}
+                paperCountByProject={paperCounts.byProject}
+                paperCountByFolder={paperCounts.recursiveByFolder}
+                unassignedCount={paperCounts.unassigned}
+                initialProjectId={activeProject?.id ?? null}
+                initialFolderId={activeFolder?.id ?? null}
+                onCreateFolder={async (projId, parentId, name) => {
+                  return saveFolder({ projectId: projId, parentId, name })
+                }}
+                onConfirm={async ({ projectId, folderId }) => {
+                  await handleBatchMoveToLocation(projectId, folderId)
+                }}
+                onClose={() => setBatchMoveMenuOpen(false)}
+              />
 
               <button
                 type="button"

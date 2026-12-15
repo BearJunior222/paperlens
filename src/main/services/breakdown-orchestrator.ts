@@ -1,3 +1,4 @@
+import path from 'path'
 import { v4 as uuidv4 } from 'uuid'
 import type {
   BreakdownDepth,
@@ -45,6 +46,12 @@ import {
   type OpenAIChatMessage,
   type OpenAIMessageContent
 } from './llm-client'
+import {
+  extractPythonCodeBlocks,
+  isRunnablePythonScript,
+  replacePythonCodeBlockInMarkdown,
+  verifyAndHealPythonCode
+} from './python-self-healer'
 
 const FOLLOWUP_GENERATOR_TIMEOUT_MS = 25_000
 
@@ -57,10 +64,20 @@ interface QueuedFollowUpGeneratorTask {
   emit: (event: StreamEvent) => void
 }
 
+interface QueuedPythonVerifyTask {
+  requestId: string
+  threadId: string
+  messageId: string
+  profile: ModelProfile
+  codes: string[]
+  emit: (event: StreamEvent) => void
+}
+
 export class BreakdownOrchestrator {
   private readonly db: PaperLensDatabase
   private readonly importer: PaperImporter
   private readonly traceLogger?: PromptTraceLogger
+  private readonly dataRoot?: string
   private readonly activeControllers = new Map<string, AbortController>()
   private followUpQueue: QueuedFollowUpGeneratorTask[] = []
   private activeFollowUpTask: {
@@ -69,11 +86,24 @@ export class BreakdownOrchestrator {
     controller: AbortController
   } | null = null
   private drainingFollowUpQueue = false
+  private pythonVerifyQueue: QueuedPythonVerifyTask[] = []
+  private activePythonVerifyTask: {
+    messageId: string
+    threadId: string
+    controller: AbortController
+  } | null = null
+  private drainingPythonVerifyQueue = false
 
-  constructor(db: PaperLensDatabase, importer: PaperImporter, traceLogger?: PromptTraceLogger) {
+  constructor(
+    db: PaperLensDatabase,
+    importer: PaperImporter,
+    traceLogger?: PromptTraceLogger,
+    dataRoot?: string
+  ) {
     this.db = db
     this.importer = importer
     this.traceLogger = traceLogger
+    this.dataRoot = dataRoot
   }
 
   abortRequest(requestId: string): void {
@@ -88,6 +118,102 @@ export class BreakdownOrchestrator {
     this.followUpQueue = this.followUpQueue.filter((t) => t.threadId !== threadId)
     if (this.activeFollowUpTask && this.activeFollowUpTask.threadId === threadId) {
       this.activeFollowUpTask.controller.abort()
+    }
+    this.pythonVerifyQueue = this.pythonVerifyQueue.filter((t) => t.threadId !== threadId)
+    if (this.activePythonVerifyTask && this.activePythonVerifyTask.threadId === threadId) {
+      this.activePythonVerifyTask.controller.abort()
+    }
+  }
+
+  private enqueuePythonAutoVerify(task: QueuedPythonVerifyTask): void {
+    this.pythonVerifyQueue.push(task)
+    if (!this.drainingPythonVerifyQueue) {
+      void this.drainPythonVerifyQueue()
+    }
+  }
+
+  private async drainPythonVerifyQueue(): Promise<void> {
+    if (this.drainingPythonVerifyQueue) return
+    this.drainingPythonVerifyQueue = true
+    try {
+      while (this.pythonVerifyQueue.length > 0) {
+        const task = this.pythonVerifyQueue.shift()!
+        await this.executePythonAutoVerifyTask(task)
+      }
+    } finally {
+      this.drainingPythonVerifyQueue = false
+    }
+  }
+
+  private async executePythonAutoVerifyTask(task: QueuedPythonVerifyTask): Promise<void> {
+    if (!this.dataRoot) return
+    const latestSettings = this.db.getAppSettings()
+    if (!latestSettings.autoVerifyPythonCode || !latestSettings.pythonPath.trim()) return
+
+    const controller = new AbortController()
+    this.activePythonVerifyTask = {
+      messageId: task.messageId,
+      threadId: task.threadId,
+      controller
+    }
+    const sandboxRoot = path.join(this.dataRoot, 'sandbox')
+    const mplConfigDir = path.join(this.dataRoot, 'mpl-cache')
+    const repairProfile = this.db.getPreferredProfile(false) ?? task.profile
+
+    try {
+      for (const originalCode of task.codes) {
+        if (controller.signal.aborted) break
+        if (!this.db.getMessage(task.messageId) || !this.db.getThread(task.threadId)) break
+
+        await verifyAndHealPythonCode({
+          pythonPath: latestSettings.pythonPath,
+          code: originalCode,
+          sandboxRoot,
+          mplConfigDir,
+          profile: repairProfile,
+          maxRepairRounds: 3,
+          messageId: task.messageId,
+          threadId: task.threadId,
+          signal: controller.signal,
+          onProgress: (progress) => {
+            if (controller.signal.aborted) return
+            task.emit({
+              requestId: task.requestId,
+              threadId: task.threadId,
+              messageId: task.messageId,
+              type: 'python_verify',
+              pythonVerify: progress
+            })
+          },
+          onPersistRepairedCode: (repairedCode) => {
+            const latestMsg = this.db.getMessage(task.messageId)
+            if (!latestMsg) return null
+            const nextContent = replacePythonCodeBlockInMarkdown(
+              latestMsg.content,
+              originalCode,
+              repairedCode
+            )
+            if (!nextContent) return null
+            const updated = this.db.updateMessageContent(task.messageId, nextContent)
+            if (updated) {
+              task.emit({
+                requestId: task.requestId,
+                threadId: task.threadId,
+                messageId: updated.id,
+                type: 'message_updated',
+                content: updated.content
+              })
+            }
+            return updated?.content ?? null
+          }
+        })
+      }
+    } catch {
+      // Silent best-effort: never interrupt user reading/chat if background auto-verify fails
+    } finally {
+      if (this.activePythonVerifyTask?.messageId === task.messageId) {
+        this.activePythonVerifyTask = null
+      }
     }
   }
 
@@ -869,6 +995,27 @@ export class BreakdownOrchestrator {
                 selectedExcerpt,
                 assistantReply: saved.content
               },
+              emit
+            })
+          }
+        }
+
+        // Option A: Auto-compile, sandbox-run & self-heal standalone Python/PyTorch scripts in background
+        if (
+          this.dataRoot &&
+          latestSettings.autoVerifyPythonCode &&
+          latestSettings.pythonPath.trim()
+        ) {
+          const runnableCodes = extractPythonCodeBlocks(saved.content)
+            .map((b) => b.code)
+            .filter((code) => isRunnablePythonScript(code))
+          if (runnableCodes.length > 0) {
+            this.enqueuePythonAutoVerify({
+              requestId,
+              threadId,
+              messageId: saved.id,
+              profile,
+              codes: runnableCodes,
               emit
             })
           }

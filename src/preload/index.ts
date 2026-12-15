@@ -6,6 +6,7 @@ import type {
   BabelDocEnqueueResult,
   BabelDocPluginConfig,
   BabelDocProgressEvent,
+  BatchMovePapersResult,
   BreakdownThread,
   BuildChatOutlineInput,
   ChatMessage,
@@ -37,10 +38,25 @@ import type {
   ProjectRecord,
   PythonEnvStatus,
   PythonRunResult,
+  PythonVerifyAndHealInput,
+  PythonVerifyAndHealResult,
   RelatedPapersResult,
   SaveModelProfileInput,
   SaveProjectFolderInput,
   SaveProjectInput,
+  ScholarInboxAlignedInput,
+  ScholarInboxCollection,
+  ScholarInboxDigestInput,
+  ScholarInboxDismissInput,
+  ScholarInboxFeedbackSummary,
+  ScholarInboxLoginResult,
+  ScholarInboxPaperListResult,
+  ScholarInboxPluginConfig,
+  ScholarInboxSearchInput,
+  ScholarInboxStatus,
+  ScholarInboxSyncRecentInput,
+  ScholarInboxSyncRecentResult,
+  ScholarInboxTrendingInput,
   SectionSummary,
   SendFollowUpInput,
   SingleImportResult,
@@ -158,7 +174,7 @@ export const api = {
       paperIds: string[],
       projectId: string | null,
       folderId?: string | null
-    ): Promise<PaperRecord[]> =>
+    ): Promise<BatchMovePapersResult> =>
       ipcRenderer.invoke('papers:batch-move', {
         paperIds,
         projectId: projectId ?? null,
@@ -256,7 +272,9 @@ export const api = {
   python: {
     check: (pythonPath?: string): Promise<PythonEnvStatus> =>
       ipcRenderer.invoke('python:check', pythonPath),
-    run: (code: string): Promise<PythonRunResult> => ipcRenderer.invoke('python:run', code)
+    run: (code: string): Promise<PythonRunResult> => ipcRenderer.invoke('python:run', code),
+    verifyAndHeal: (input: PythonVerifyAndHealInput): Promise<PythonVerifyAndHealResult> =>
+      ipcRenderer.invoke('python:verify-and-heal', input)
   },
   ai: {
     startBreakdown: (input: StartBreakdownInput): Promise<{ requestId: string }> =>
@@ -336,6 +354,45 @@ export const api = {
       items: DiscoveryTranslateInputItem[]
     ): Promise<DiscoveryTranslationEntry[]> =>
       ipcRenderer.invoke('discovery-translate:translate-batch', items)
+  },
+  scholarInbox: {
+    getConfig: (): Promise<ScholarInboxPluginConfig> =>
+      ipcRenderer.invoke('scholar-inbox:get-config'),
+    saveConfig: (patch: Partial<ScholarInboxPluginConfig>): Promise<ScholarInboxPluginConfig> =>
+      ipcRenderer.invoke('scholar-inbox:save-config', patch),
+    getStatus: (verifyRemote?: boolean): Promise<ScholarInboxStatus> =>
+      ipcRenderer.invoke('scholar-inbox:status', Boolean(verifyRemote)),
+    loginWithMagicLink: (rawInput: string): Promise<ScholarInboxLoginResult> =>
+      ipcRenderer.invoke('scholar-inbox:login-magic-link', rawInput),
+    openLoginWindow: (): Promise<ScholarInboxLoginResult> =>
+      ipcRenderer.invoke('scholar-inbox:login-window'),
+    logout: (): Promise<ScholarInboxStatus> => ipcRenderer.invoke('scholar-inbox:logout'),
+    getDigest: (input?: ScholarInboxDigestInput): Promise<ScholarInboxPaperListResult> =>
+      ipcRenderer.invoke('scholar-inbox:digest', input ?? {}),
+    getAligned: (input?: ScholarInboxAlignedInput): Promise<ScholarInboxPaperListResult> =>
+      ipcRenderer.invoke('scholar-inbox:aligned', input ?? {}),
+    syncRecentCollection: (
+      input?: ScholarInboxSyncRecentInput
+    ): Promise<ScholarInboxSyncRecentResult> =>
+      ipcRenderer.invoke('scholar-inbox:sync-recent', input ?? {}),
+    getTrending: (input?: ScholarInboxTrendingInput): Promise<ScholarInboxPaperListResult> =>
+      ipcRenderer.invoke('scholar-inbox:trending', input ?? {}),
+    search: (input: ScholarInboxSearchInput): Promise<ScholarInboxPaperListResult> =>
+      ipcRenderer.invoke('scholar-inbox:search', input),
+    listCollections: (): Promise<ScholarInboxCollection[]> =>
+      ipcRenderer.invoke('scholar-inbox:collections'),
+    getCollectionPapers: (collectionId: string): Promise<ScholarInboxPaperListResult> =>
+      ipcRenderer.invoke('scholar-inbox:collection-papers', collectionId),
+    toggleBookmark: (paperId: string, bookmarked: boolean): Promise<boolean> =>
+      ipcRenderer.invoke('scholar-inbox:toggle-bookmark', paperId, bookmarked),
+    dismissPaper: (input: ScholarInboxDismissInput): Promise<ScholarInboxFeedbackSummary> =>
+      ipcRenderer.invoke('scholar-inbox:dismiss-paper', input),
+    getFeedback: (): Promise<ScholarInboxFeedbackSummary> =>
+      ipcRenderer.invoke('scholar-inbox:get-feedback'),
+    restoreDismissed: (key: string): Promise<ScholarInboxFeedbackSummary> =>
+      ipcRenderer.invoke('scholar-inbox:restore-dismissed', key),
+    clearFeedback: (scopeKey?: string | null): Promise<ScholarInboxFeedbackSummary> =>
+      ipcRenderer.invoke('scholar-inbox:clear-feedback', scopeKey ?? null)
   },
   storage: {
     scan: (): Promise<StorageScanReport> => ipcRenderer.invoke('storage:scan'),
